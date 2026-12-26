@@ -171,7 +171,7 @@ static PENDING_RESTORE: parking_lot::Mutex<Option<PendingRestore>> =
 static NEXT_RESTORE_GENERATION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-const DEFERRED_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(750);
+const DEFERRED_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(180);
 const MATERIAL_CONSUMPTION_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 const SECURE_INPUT_RETRY_COUNT: usize = 3;
 const SECURE_INPUT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(40);

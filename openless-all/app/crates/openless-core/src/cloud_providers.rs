@@ -2649,6 +2649,18 @@ fn map_omni_error(error: impl std::fmt::Display) -> BackendError {
     )
 }
 
+fn is_realtime_silence_error(error: &crate::polish::LLMError) -> bool {
+    matches!(
+        error,
+        crate::polish::LLMError::Network(msg)
+            if msg == "OpenAI Realtime recording is too short or contains no audio"
+    ) || matches!(
+        error,
+        crate::polish::LLMError::InvalidResponse { status: 200, body }
+            if body == "Realtime returned no text"
+    )
+}
+
 fn omni_usage_purpose(context: &DictationContext) -> crate::usage_ledger::ServicePurpose {
     match usage_purpose(context) {
         crate::usage_ledger::ServicePurpose::DictationPostprocess => {
@@ -3438,13 +3450,25 @@ impl DictationEngine for SharedOmniDictationEngine {
                 _ = cancellation.cancelled() => Err(cancelled_omni_error()),
                 result = async {
                     if let Some(live) = live {
-                        crate::host_document::permission::dispatch(
+                        match crate::host_document::permission::dispatch(
                             document_permit,
                             live.finish(&system_prompt),
-                        ).await?.map(|transcript| transcript.text).map_err(|error| match error {
-                            crate::omni::LiveOmniError::Transcription(error) => map_asr_error(error),
-                            crate::omni::LiveOmniError::Composition(error) => map_omni_error(error),
-                        })
+                        )
+                        .await?
+                        {
+                            Ok(transcript) => Ok(transcript.text),
+                            Err(crate::omni::LiveOmniError::Composition(error))
+                                if is_realtime_silence_error(&error) =>
+                            {
+                                Ok(String::new())
+                            }
+                            Err(crate::omni::LiveOmniError::Transcription(error)) => {
+                                Err(map_asr_error(error))
+                            }
+                            Err(crate::omni::LiveOmniError::Composition(error)) => {
+                                Err(map_omni_error(error))
+                            }
+                        }
                     } else {
                         crate::host_document::permission::dispatch(document_permit, provider.complete_streaming(
                             &system_prompt, &user_text, Some(&wav), on_delta, should_cancel,
@@ -3502,18 +3526,37 @@ impl DictationEngine for SharedOmniDictationEngine {
                 }
                 Ok(_) => {
                     if let Some(archive) = &mut usage_archive {
-                        archive.outcome = Some(crate::usage_ledger::ServiceOutcome::Failed);
+                        let has_tokens = session.observed_usage.lock().is_some();
+                        archive.outcome = Some(if session.cancellation.is_cancelled() {
+                            crate::usage_ledger::ServiceOutcome::Cancelled
+                        } else if has_tokens {
+                            crate::usage_ledger::ServiceOutcome::Succeeded
+                        } else {
+                            crate::usage_ledger::ServiceOutcome::Cancelled
+                        });
                     }
-                    let error = BackendError::new(
-                        BackendErrorCode::Provider,
-                        "Omni provider returned empty output",
-                    );
+                    if !context.recording.archive_successful_recording {
+                        if let Some(rec_archive) = archive.as_ref() {
+                            if rec_archive.is_available() {
+                                let _ = rec_archive.discard().await;
+                            }
+                        }
+                    }
+                    let has_audio_recording = archive.as_ref().map(|item| item.is_available());
                     remove_omni_session(&sessions, session_id, &session);
-                    let mut failure = EngineFailure::new(error, EngineFailureStage::Polishing);
-                    failure.duration_ms = Some(duration_ms);
-                    failure.polish_ms = polish_ms;
-                    failure.has_audio_recording = archive.as_ref().map(|item| item.is_available());
-                    return Err(failure);
+                    return Ok(EngineResult {
+                        raw_text: String::new(),
+                        asr_transcript: None,
+                        polished_text: String::new(),
+                        polish_source: None,
+                        asr_call_label: None,
+                        llm_call_label: None,
+                        duration_ms,
+                        polish_failed: false,
+                        asr_ms: None,
+                        polish_ms: None,
+                        has_audio_recording,
+                    });
                 }
                 Err(error) => {
                     if let Some(archive) = &mut usage_archive {
@@ -4231,6 +4274,30 @@ fn strip_omni_markers(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn realtime_silence_error_matches_only_empty_or_too_short_rejections() {
+        assert!(super::is_realtime_silence_error(
+            &crate::polish::LLMError::Network(
+                "OpenAI Realtime recording is too short or contains no audio".into()
+            )
+        ));
+        assert!(super::is_realtime_silence_error(
+            &crate::polish::LLMError::InvalidResponse {
+                status: 200,
+                body: "Realtime returned no text".into(),
+            }
+        ));
+        assert!(!super::is_realtime_silence_error(
+            &crate::polish::LLMError::Network("connection reset by peer".into())
+        ));
+        assert!(!super::is_realtime_silence_error(
+            &crate::polish::LLMError::InvalidResponse {
+                status: 500,
+                body: "Realtime returned no text".into(),
+            }
+        ));
+    }
+
     #[test]
     fn shared_omni_provider_coverage_includes_native_realtime_without_changing_chat() {
         assert!(super::SHARED_OMNI_PROVIDER_TYPES

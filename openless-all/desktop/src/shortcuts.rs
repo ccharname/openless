@@ -157,7 +157,8 @@ fn report<T>(core: &OpenLessBackend, result: Result<T, BackendError>) {
         if matches!(
             err.code,
             BackendErrorCode::Cancelled | BackendErrorCode::InvalidState
-        ) {
+        ) || err.message == "transcription provider returned an empty transcript"
+        {
             return;
         }
         let _ = core.request_host_action(HostAction::Notify(err.message));
