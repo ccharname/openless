@@ -207,6 +207,7 @@ pub(crate) struct ToastOverlay {
     hovered: bool,
     focused: bool,
     live_text: SharedString,
+    tick_task: Option<Task<()>>,
 }
 
 impl ToastOverlay {
@@ -227,6 +228,7 @@ impl ToastOverlay {
             hovered: false,
             focused: false,
             live_text: SharedString::default(),
+            tick_task: None,
         }
     }
 
@@ -725,6 +727,7 @@ impl Render for ToastOverlay {
 
         let live_node = access::live_region("toast-live-region", self.live_text.clone(), false);
         let Some(active) = self.active.as_mut() else {
+            self.tick_task = None;
             return div().absolute().inset_0().child(live_node);
         };
 
@@ -765,13 +768,10 @@ impl Render for ToastOverlay {
             }
         };
 
-        // Keep continuous animation frames while spinner or active Undo countdown runs.
-        if active.exiting.is_none()
+        // Drive steady spinner / Undo countdown at ~30fps instead of 120Hz full-window redraws.
+        let need_tick = active.exiting.is_none()
             && !disabled
-            && (active.req.kind == ToastKind::Progress || (active.is_undo() && !paused))
-        {
-            need_frame = true;
-        }
+            && (active.req.kind == ToastKind::Progress || (active.is_undo() && !paused));
 
         // Compute sheen progress (900ms EASE_OUT, completion only, disabled in reduced motion).
         let sheen_t = if reduced || disabled {
@@ -834,6 +834,7 @@ impl Render for ToastOverlay {
         if need_frame {
             w.request_animation_frame();
         }
+        let schedule_tick = !need_frame && need_tick;
 
         // Surface gradient matched to OpenLess dialog palette.
         let top_bg = Hsla::from(rgb(if p.dark { 0x242428 } else { 0xffffff }));
@@ -1131,6 +1132,19 @@ impl Render for ToastOverlay {
         );
 
         let top_dp = if cfg!(target_os = "macos") { 39. } else { 12. };
+        if schedule_tick {
+            if self.tick_task.is_none() {
+                self.tick_task = Some(cx.spawn(async move |this, cx| {
+                    Timer::after(Duration::from_millis(33)).await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.tick_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.tick_task = None;
+        }
         div()
             .absolute()
             .inset_0()

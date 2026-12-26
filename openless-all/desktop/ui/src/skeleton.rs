@@ -12,6 +12,7 @@ const MAX_PULSE_CYCLES: f32 = 3.0;
 struct SkeletonClocks {
     starts: HashMap<(AnyWindowHandle, SharedString), Instant>,
     watched: HashSet<AnyWindowHandle>,
+    scheduled: HashMap<(AnyWindowHandle, EntityId), Instant>,
 }
 
 impl Global for SkeletonClocks {}
@@ -21,6 +22,7 @@ fn pulse_alpha(key: &SharedString, window: &mut Window, cx: &mut App) -> f32 {
         return 0.72;
     }
     let handle = window.window_handle();
+    let view_id = window.current_view();
     let now = Instant::now();
     let (started, need_watch) = {
         let clocks = cx.default_global::<SkeletonClocks>();
@@ -37,6 +39,7 @@ fn pulse_alpha(key: &SharedString, window: &mut Window, cx: &mut App) -> f32 {
                 let clocks = cx.global_mut::<SkeletonClocks>();
                 clocks.watched.remove(&handle);
                 clocks.starts.retain(|(w, _), _| *w != handle);
+                clocks.scheduled.retain(|(w, _), _| *w != handle);
             }
         })
         .detach();
@@ -46,7 +49,27 @@ fn pulse_alpha(key: &SharedString, window: &mut Window, cx: &mut App) -> f32 {
     if elapsed_ms >= total_ms {
         return 0.72;
     }
-    window.request_animation_frame();
+    let due = {
+        let clocks = cx.global_mut::<SkeletonClocks>();
+        let slot = (handle, view_id);
+        let due = clocks.scheduled.get(&slot).is_none_or(|t| now >= *t);
+        if due {
+            clocks
+                .scheduled
+                .insert(slot, now + Duration::from_millis(33));
+        }
+        due
+    };
+    if due {
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let _ = cx.update(|_, cx| cx.notify(view_id));
+            })
+            .detach();
+    }
     let phase = (elapsed_ms / PULSE_CYCLE_MS) * std::f32::consts::TAU;
     0.58 + 0.24 * (0.5 - 0.5 * phase.cos())
 }

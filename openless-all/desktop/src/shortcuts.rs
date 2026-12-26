@@ -895,7 +895,7 @@ impl openless_ui::Platform for Platform {
     fn recording(&self, active: bool, cue: bool) {
         hotkey::set_esc_exclusive(active);
         if active && cue {
-            openless_desktop_host::native_audio_cue::play_start();
+            openless_desktop_host::native_audio_cue::play_start_after_capture();
         } else if !active {
             openless_desktop_host::native_audio_cue::stop();
         }

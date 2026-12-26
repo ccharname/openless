@@ -148,12 +148,15 @@ pub(crate) fn backend_dependencies(
         .with_async_startup_spawner(Arc::clone(&task_spawner)),
     );
     let dictation = Arc::new(openless_core::DictationEngineRouter::new(traditional));
-    let production_omni: Arc<dyn DictationEngine> =
-        Arc::new(openless_core::SharedOmniDictationEngine::with_task_spawner(
-            Arc::clone(&credential_store),
-            recorder,
-            Arc::clone(&task_spawner),
-        ));
+    let production_omni = openless_core::SharedOmniDictationEngine::with_task_spawner(
+        Arc::clone(&credential_store),
+        recorder,
+        Arc::clone(&task_spawner),
+    );
+    let production_omni: Arc<dyn DictationEngine> = Arc::new(match &usage_recorder {
+        Some(recorder) => production_omni.with_usage_recorder(Arc::clone(recorder)),
+        None => production_omni,
+    });
     for provider_type in openless_core::SHARED_OMNI_PROVIDER_TYPES {
         dictation
             .register_omni(*provider_type, Arc::clone(&production_omni))

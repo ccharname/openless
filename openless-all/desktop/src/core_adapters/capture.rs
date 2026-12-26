@@ -347,7 +347,7 @@ impl PendingAudioCapture for NativePendingAudioCapture {
                     Arc::new(AudioConsumerBridge { inner: consumer });
                 let mute = recording_plan
                     .mute_during_recording
-                    .then(crate::audio_mute::AudioMuteGuard::activate)
+                    .then(|| activate_recording_mute(&backend_for_recording))
                     .and_then(|result| {
                         result
                             .map_err(|error| {
@@ -899,6 +899,20 @@ impl ActiveRecording for NativeActiveRecording {
     }
 }
 
+fn activate_recording_mute(
+    backend: &BackendSlot,
+) -> Result<crate::audio_mute::AudioMuteGuard, String> {
+    let play_cue = backend
+        .lock()
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+        .is_some_and(|b| b.get_preferences().audio_cue_on_record);
+    if play_cue {
+        openless_desktop_host::native_audio_cue::play_start_before_mute();
+    }
+    crate::audio_mute::AudioMuteGuard::activate()
+}
+
 fn prepare_recording_options<M>(
     archive_path: Result<Option<PathBuf>, impl std::fmt::Display>,
     mute_enabled: bool,
@@ -1061,7 +1075,7 @@ impl AudioRecorder for NativeAudioRecorder {
                 let (archive_path, mute) = prepare_recording_options(
                     archive_path,
                     recording_plan.mute_during_recording,
-                    crate::audio_mute::AudioMuteGuard::activate,
+                    || activate_recording_mute(&backend_for_recording),
                 );
                 let archive_lease = archive_path
                     .as_deref()

@@ -323,7 +323,8 @@ impl Video {
         })
         .detach();
         let paused = crate::capsule::reduced_motion();
-        if paused {
+        let hidden = !w.is_window_active();
+        if paused || hidden {
             let _ = control.send(Playback::Pause(true));
         }
         Self {
@@ -334,7 +335,7 @@ impl Video {
             frame: None,
             audio: None,
             paused,
-            hidden: false,
+            hidden,
             failed: false,
             epoch: 0,
         }

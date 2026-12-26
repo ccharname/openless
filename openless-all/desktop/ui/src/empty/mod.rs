@@ -7,7 +7,7 @@ use gpui::{prelude::*, *};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 const ENTER_MS: f32 = crate::motion::DURATION_MD_MS;
@@ -105,6 +105,7 @@ struct EmptyUiState {
     details_open: HashSet<(AnyWindowHandle, SharedString)>,
     watched: HashSet<AnyWindowHandle>,
     spin_epoch: Option<Instant>,
+    spin_scheduled: HashMap<(AnyWindowHandle, EntityId), Instant>,
 }
 
 impl Global for EmptyUiState {}
@@ -121,6 +122,7 @@ fn ensure_window_cleanup(window: &Window, cx: &mut App) {
             state.watched.remove(&handle);
             state.entered.retain(|(w, _), _| *w != handle);
             state.details_open.retain(|(w, _)| *w != handle);
+            state.spin_scheduled.retain(|(w, _), _| *w != handle);
         }
     })
     .detach();
@@ -168,11 +170,30 @@ fn spin_turns(window: &mut Window, cx: &mut App) -> f32 {
     }
     ensure_window_cleanup(window, cx);
     let now = Instant::now();
-    let epoch = *cx
-        .global_mut::<EmptyUiState>()
-        .spin_epoch
-        .get_or_insert(now);
-    window.request_animation_frame();
+    let handle = window.window_handle();
+    let view_id = window.current_view();
+    let (epoch, due) = {
+        let state = cx.global_mut::<EmptyUiState>();
+        let epoch = *state.spin_epoch.get_or_insert(now);
+        let key = (handle, view_id);
+        let due = state.spin_scheduled.get(&key).is_none_or(|t| now >= *t);
+        if due {
+            state
+                .spin_scheduled
+                .insert(key, now + Duration::from_millis(33));
+        }
+        (epoch, due)
+    };
+    if due {
+        window
+            .spawn(cx, async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(33))
+                    .await;
+                let _ = cx.update(|_, cx| cx.notify(view_id));
+            })
+            .detach();
+    }
     let ms = now.saturating_duration_since(epoch).as_secs_f32() * 1000.0;
     (ms / SPIN_PERIOD_MS).fract()
 }
