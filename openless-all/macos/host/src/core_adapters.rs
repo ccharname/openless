@@ -938,6 +938,7 @@ impl NativeTextInsertionSession {
     }
 
     async fn insert_final(&self, text: String) -> Result<InsertOutcome, BackendError> {
+        let target_bundle_id = crate::selection::bundle_id_for_target(&self.insertion_target);
         {
             let parts = crate::dictation_references::delivery_plan(self.session_id, &text);
             if let Some(parts) = crate::insertion::material_delivery::prepare(parts, || {
@@ -993,9 +994,10 @@ impl NativeTextInsertionSession {
         }
 
         if let Err(error) = self.restore_insertion_target() {
-
             {
-                log::warn!("[core-adapter] copying transcript to clipboard: {error}");
+                log::warn!(
+                    "[core-adapter] copiedFallback: restore_insertion_target failed ({error}); bundle_id={target_bundle_id:?}"
+                );
                 return self.copy_fallback(text).await;
             }
         }
@@ -1017,6 +1019,10 @@ impl NativeTextInsertionSession {
                     && !current()
                     && !crate::selection::selection_insertion_target_is_cancelled(&target)
                 {
+                    let bundle_id = crate::selection::bundle_id_for_target(&target);
+                    log::warn!(
+                        "[core-adapter] copiedFallback: destination not current during insert_guarded (follow_cursor={follow_cursor}, bundle_id={bundle_id:?})"
+                    );
                     return map_insert_status(inserter.copy_fallback(&text));
                 }
                 map_insert_status(status)

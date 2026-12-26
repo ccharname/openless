@@ -91,7 +91,10 @@ extern "C" fn callback(
     if key != 176 {
         return event;
     }
-    if !ctx.state.held && crate::unicode_keystroke::is_secure_input_enabled() {
+    if !ctx.state.held
+        && (crate::unicode_keystroke::is_secure_input_enabled()
+            || crate::hotkey::platform::is_loginwindow_or_screen_locked())
+    {
         return event;
     }
     let (flags, repeat) = unsafe {

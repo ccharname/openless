@@ -46,6 +46,31 @@ pub(crate) async fn resolve_session_provider(
             }
             Err(error) => return Err(error),
         };
+        let legacy_id = if slot == ProviderSlot::Omni
+            && legacy_id == "custom"
+            && !preference_fallback.trim().is_empty()
+            && preference_fallback.trim() != "custom"
+        {
+            let custom_key = CredentialKey::new(
+                CredentialNamespace::Omni,
+                Some("custom".to_string()),
+                crate::credentials::OMNI_API_KEY_ACCOUNT,
+            )?;
+            let custom_has_key = match credential_store.read(custom_key).await {
+                Ok(value) => value
+                    .map(crate::credentials::SecretValue::into_exposed)
+                    .is_some_and(|v| !v.trim().is_empty()),
+                Err(error) if error.code == BackendErrorCode::Unsupported => false,
+                Err(error) => return Err(error),
+            };
+            if custom_has_key {
+                legacy_id
+            } else {
+                preference_fallback.trim().to_string()
+            }
+        } else {
+            legacy_id
+        };
         (legacy_id.clone(), legacy_id)
     };
     channel_invocation(credential_store, slot, provider_id, provider_type).await
@@ -443,5 +468,20 @@ mod tests {
         assert_eq!(multimodal.provider_id, "dashscope-omni");
         assert_eq!(multimodal.provider_type, "dashscope-omni");
         assert_eq!(multimodal.model.as_deref(), Some("omni-model"));
+    }
+
+    #[tokio::test]
+    async fn unconfigured_custom_omni_slot_falls_back_to_active_omni_preference() {
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::default());
+        store
+            .set_active_provider(ProviderSlot::Omni, "custom".into())
+            .await
+            .unwrap();
+        let resolved =
+            resolve_session_provider(&store, ProviderSlot::Omni, "dashscope-realtime")
+                .await
+                .unwrap();
+        assert_eq!(resolved.provider_id, "dashscope-realtime");
+        assert_eq!(resolved.provider_type, "dashscope-realtime");
     }
 }

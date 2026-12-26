@@ -22,6 +22,30 @@ pub trait ClipboardDelivery {
     fn owns_write(&mut self, receipt: Option<u64>) -> bool { revision_matches(receipt, self.sequence()) }
     fn paste(&mut self) -> Result<(), DispatchError>;
     fn wait_for_consumption(&mut self);
+    fn wait_for_confirmation(&mut self) {
+        self.wait_for_consumption();
+    }
+    fn backup_snapshot(&mut self) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+        Ok(None)
+    }
+    fn restore_snapshot_if_revision(
+        &mut self,
+        _snapshot: Box<dyn std::any::Any + Send>,
+        _expected: Option<u64>,
+    ) -> Result<bool, String> {
+        Ok(false)
+    }
+    fn schedule_deferred_restore(
+        &mut self,
+        _snapshot: Box<dyn std::any::Any + Send>,
+        _expected: Option<u64>,
+    ) -> bool {
+        false
+    }
+    fn cancel_pending_restore(&mut self) {}
+    fn skips_sync_consumption_wait(&self) -> bool {
+        false
+    }
 }
 
 pub enum DispatchError {
@@ -29,9 +53,14 @@ pub enum DispatchError {
     OutcomeUnknown,
 }
 
+enum BackupData {
+    Snapshot(Box<dyn std::any::Any + Send>),
+    Text(Option<String>),
+}
+
 struct ClipboardRestorePlan {
     inserted_text: String,
-    previous_text: Option<String>,
+    previous: Option<BackupData>,
     sequence: Option<u64>,
 }
 
@@ -45,6 +74,7 @@ pub fn copy_with(
     still_current: impl FnOnce() -> bool,
 ) -> Result<Option<u64>, String> {
     let _delivery = lock();
+    clipboard.cancel_pending_restore();
     if !still_current() {
         return Err("selection session cancelled".into());
     }
@@ -64,6 +94,7 @@ pub fn copy_if_current_with(
     still_current: impl FnOnce() -> bool,
 ) -> Result<bool, String> {
     let _delivery = lock();
+    clipboard.cancel_pending_restore();
     if !still_current() || !revision_matches(expected, clipboard.sequence()) {
         return Ok(false);
     }
@@ -83,13 +114,22 @@ fn owns(clipboard: &mut impl ClipboardDelivery, plan: &ClipboardRestorePlan) -> 
             .is_none_or(|sequence| clipboard.sequence() == Some(sequence))
 }
 
-fn restore(clipboard: &mut impl ClipboardDelivery, plan: &ClipboardRestorePlan) {
-    if owns(clipboard, plan) {
-        if let Some(previous) = &plan.previous_text {
-            if let Err(error) = clipboard.set_text_if_revision(previous, plan.sequence) {
+fn restore(clipboard: &mut impl ClipboardDelivery, mut plan: ClipboardRestorePlan) {
+    if !owns(clipboard, &plan) {
+        return;
+    }
+    match plan.previous.take() {
+        Some(BackupData::Snapshot(snapshot)) => {
+            if let Err(error) = clipboard.restore_snapshot_if_revision(snapshot, plan.sequence) {
+                log::warn!("[insertion] clipboard snapshot restore failed: {error}");
+            }
+        }
+        Some(BackupData::Text(Some(previous))) => {
+            if let Err(error) = clipboard.set_text_if_revision(&previous, plan.sequence) {
                 log::warn!("[insertion] clipboard restore failed: {error}");
             }
         }
+        Some(BackupData::Text(None)) | None => {}
     }
 }
 
@@ -119,6 +159,7 @@ pub fn insert_with_confirmation(
     confirm: Option<impl FnOnce() -> bool>,
 ) -> InsertStatus {
     if text.is_empty() {
+        log::info!("[insertion] copiedFallback: empty text requested");
         return InsertStatus::CopiedFallback;
     }
     let _delivery = lock();
@@ -128,10 +169,17 @@ pub fn insert_with_confirmation(
     if expected.is_some() && !revision_matches(expected, clipboard.sequence()) {
         return InsertStatus::NotRequested;
     }
-    let previous_text = match clipboard.text() {
-        Ok(previous) => previous,
+    let previous = match clipboard.backup_snapshot() {
+        Ok(Some(snapshot)) => BackupData::Snapshot(snapshot),
+        Ok(None) => match clipboard.text() {
+            Ok(previous) => BackupData::Text(previous),
+            Err(error) => {
+                log::warn!("[insertion] clipboard backup failed: {error}");
+                return InsertStatus::Failed;
+            }
+        },
         Err(error) => {
-            log::warn!("[insertion] clipboard backup failed: {error}");
+            log::warn!("[insertion] clipboard snapshot backup failed: {error}");
             return InsertStatus::Failed;
         }
     };
@@ -145,11 +193,12 @@ pub fn insert_with_confirmation(
     }
     let plan = ClipboardRestorePlan {
         inserted_text: text.to_string(),
-        previous_text,
+        previous: Some(previous),
         sequence: clipboard.owned_sequence(),
     };
     if !still_current() {
         if owns(clipboard, &plan) {
+            log::warn!("[insertion] copiedFallback: target changed between clipboard write and paste");
             return InsertStatus::CopiedFallback;
         }
         return InsertStatus::NotRequested;
@@ -161,20 +210,38 @@ pub fn insert_with_confirmation(
         Ok(()) | Err(DispatchError::OutcomeUnknown) => InsertStatus::PasteSent,
         Err(DispatchError::NotSent) => {
             return if owns(clipboard, &plan) {
+                log::warn!("[insertion] copiedFallback: paste dispatch not sent");
                 InsertStatus::CopiedFallback
             } else {
                 InsertStatus::NotRequested
             };
         }
     };
-    clipboard.wait_for_consumption();
-    let confirmed = confirm.map(|confirm| confirm());
-    if restore_after_paste && confirmed != Some(false) {
-        restore(clipboard, &plan);
-    }
-    if confirmed == Some(true) {
-        InsertStatus::Inserted
+    if confirm.is_some() {
+        clipboard.wait_for_confirmation();
+        let confirmed = confirm.map(|confirm| confirm());
+        if restore_after_paste && confirmed != Some(false) {
+            restore(clipboard, plan);
+        }
+        if confirmed == Some(true) {
+            InsertStatus::Inserted
+        } else {
+            status
+        }
+    } else if clipboard.skips_sync_consumption_wait() {
+        if restore_after_paste {
+            if let Some(BackupData::Snapshot(snapshot)) = plan.previous {
+                if !clipboard.schedule_deferred_restore(snapshot, plan.sequence) {
+                    log::warn!("[insertion] deferred clipboard restore skipped (ownership lost)");
+                }
+            }
+        }
+        status
     } else {
+        clipboard.wait_for_consumption();
+        if restore_after_paste {
+            restore(clipboard, plan);
+        }
         status
     }
 }

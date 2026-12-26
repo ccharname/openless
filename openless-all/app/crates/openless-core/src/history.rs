@@ -14,6 +14,7 @@ use crate::persistence::atomic_write;
 use crate::types::{DictationSession, HistoryReference, HistoryReferenceKind, HistorySource};
 
 pub const HISTORY_CAP: usize = 200;
+const HISTORY_SAFETY_CAP: usize = 50_000;
 const HISTORY_MATERIALS_DIR: &str = "history-materials";
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "heic",
@@ -714,8 +715,8 @@ fn retain_with_policy<T: RetentionRow>(
         });
     }
     let cap = max_entries
-        .map(|count| (count as usize).clamp(5, HISTORY_CAP))
-        .unwrap_or(HISTORY_CAP);
+        .map(|count| (count as usize).clamp(5, HISTORY_SAFETY_CAP))
+        .unwrap_or(HISTORY_SAFETY_CAP);
     let mut ordinary_seen = 0usize;
     sessions.retain(|session| {
         if matches!(
@@ -742,8 +743,8 @@ fn retain_ask_history<T: RetentionRow>(
     let cutoff =
         (retention_days > 0).then(|| now - chrono::Duration::days(i64::from(retention_days)));
     let cap = max_entries
-        .map(|count| (count as usize).clamp(5, HISTORY_CAP))
-        .unwrap_or(HISTORY_CAP);
+        .map(|count| (count as usize).clamp(5, HISTORY_SAFETY_CAP))
+        .unwrap_or(HISTORY_SAFETY_CAP);
     let mut seen = 0;
     sessions.retain(|session| {
         if session.source() != HistorySource::Qa {
@@ -1099,5 +1100,101 @@ mod tests {
         assert!(!stored_path.exists());
 
         let _ = crate::fs_ops::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn none_max_entries_retains_more_than_200_records_within_retention_days() {
+        let temp = Temp::new("over-200-none");
+        let store = temp.store();
+        let now = chrono::Utc::now();
+        let mut sessions: Vec<DictationSession> = (0..260)
+            .map(|i| {
+                session(
+                    &format!("recent-{i}"),
+                    (now - chrono::Duration::minutes(i)).to_rfc3339(),
+                )
+            })
+            .collect();
+        sessions.push(session(
+            "expired",
+            (now - chrono::Duration::days(31)).to_rfc3339(),
+        ));
+
+        retain_with_policy(&mut sessions, 30, None, now);
+        assert_eq!(sessions.len(), 260);
+        assert!(sessions.iter().all(|s| s.id != "expired"));
+
+        let mut ask_sessions: Vec<DictationSession> = (0..240)
+            .map(|i| {
+                let mut entry = session(
+                    &format!("ask-{i}"),
+                    (now - chrono::Duration::minutes(i)).to_rfc3339(),
+                );
+                entry.source = HistorySource::Qa;
+                entry
+            })
+            .collect();
+        ask_sessions.push({
+            let mut expired = session("ask-expired", (now - chrono::Duration::days(31)).to_rfc3339());
+            expired.source = HistorySource::Qa;
+            expired
+        });
+
+        retain_ask_history(&mut ask_sessions, 30, None, now);
+        assert_eq!(ask_sessions.len(), 240);
+        assert!(ask_sessions.iter().all(|s| s.id != "ask-expired"));
+        let _ = store;
+    }
+
+    #[test]
+    fn explicit_max_entries_above_200_is_not_clamped_to_200() {
+        let now = chrono::Utc::now();
+        let mut sessions: Vec<DictationSession> = (0..320)
+            .map(|i| {
+                session(
+                    &format!("entry-{i}"),
+                    (now - chrono::Duration::minutes(i)).to_rfc3339(),
+                )
+            })
+            .collect();
+
+        retain_with_policy(&mut sessions, 30, Some(250), now);
+        assert_eq!(sessions.len(), 250);
+        assert_eq!(sessions.first().unwrap().id, "entry-0");
+        assert_eq!(sessions.last().unwrap().id, "entry-249");
+
+        let mut ask_sessions: Vec<DictationSession> = (0..280)
+            .map(|i| {
+                let mut entry = session(
+                    &format!("ask-{i}"),
+                    (now - chrono::Duration::minutes(i)).to_rfc3339(),
+                );
+                entry.source = HistorySource::Qa;
+                entry
+            })
+            .collect();
+
+        retain_ask_history(&mut ask_sessions, 30, Some(230), now);
+        assert_eq!(ask_sessions.len(), 230);
+    }
+
+    #[test]
+    fn store_append_with_none_max_entries_keeps_more_than_200_entries() {
+        let temp = Temp::new("store-over-200");
+        let store = temp.store();
+        let now = chrono::Utc::now();
+        for i in 0..210 {
+            store
+                .append_with_retention(
+                    session(&format!("s-{i}"), (now - chrono::Duration::minutes(210 - i)).to_rfc3339()),
+                    30,
+                    None,
+                )
+                .unwrap();
+        }
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 210);
+        assert_eq!(listed[0].id, "s-209");
+        assert_eq!(listed[209].id, "s-0");
     }
 }

@@ -645,6 +645,69 @@ pub(crate) mod platform {
     const NX_SUBTYPE_AUX_CONTROL_BUTTONS: i16 = 8;
     const NX_NUM_SCANNED_SPECIAL_KEYS: u16 = 24;
     const FN_TAP_MAX_DURATION: std::time::Duration = std::time::Duration::from_millis(350);
+    const LOGINWINDOW_BUNDLE_ID: &str = "com.apple.loginwindow";
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
+    }
+
+    pub(crate) fn should_suppress_hotkey_activation(
+        screen_locked: bool,
+        front_bundle_id: Option<&str>,
+    ) -> bool {
+        screen_locked || front_bundle_id == Some(LOGINWINDOW_BUNDLE_ID)
+    }
+
+    fn is_screen_locked() -> bool {
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+
+        let dict_ref = unsafe { CGSessionCopyCurrentDictionary() };
+        if dict_ref.is_null() {
+            return false;
+        }
+        let dict: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_create_rule(dict_ref) };
+        let locked_key = CFString::new("CGSSessionScreenIsLocked");
+        if let Some(value) = dict.find(&locked_key) {
+            if let Some(b) = value.downcast::<CFBoolean>() {
+                if bool::from(b) {
+                    return true;
+                }
+            } else if let Some(n) = value.downcast::<CFNumber>() {
+                if n.to_i64().is_some_and(|v| v != 0) {
+                    return true;
+                }
+            }
+        }
+        let console_key = CFString::new("kCGSSessionOnConsoleKey");
+        if let Some(value) = dict.find(&console_key) {
+            if let Some(b) = value.downcast::<CFBoolean>() {
+                if !bool::from(b) {
+                    return true;
+                }
+            } else if let Some(n) = value.downcast::<CFNumber>() {
+                if n.to_i64() == Some(0) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_loginwindow_or_screen_locked() -> bool {
+        if is_screen_locked() {
+            return true;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            let (_, bundle_id) = crate::selection::current_front_app_parts();
+            should_suppress_hotkey_activation(false, bundle_id.as_deref())
+        })
+    }
 
     struct CallbackContext {
         shared: Arc<Shared>,
@@ -653,7 +716,7 @@ pub(crate) mod platform {
         combo_tx: Sender<HotkeyCombinedEdge>,
         fn_pressed_at: parking_lot::Mutex<Option<std::time::Instant>>,
         handles: Arc<MacShutdownHandles>,
-
+        is_suppressed: fn() -> bool,
     }
 
     fn run_listen_loop(
@@ -688,7 +751,7 @@ pub(crate) mod platform {
             combo_tx,
             fn_pressed_at: parking_lot::Mutex::new(None),
             handles: Arc::clone(&handles),
-
+            is_suppressed: is_loginwindow_or_screen_locked,
         }));
 
         unsafe {
@@ -826,6 +889,11 @@ pub(crate) mod platform {
             }
             KEY_DOWN => {
                 let keycode = unsafe { CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE) };
+                let suppressed = !ctx.shared.recording_active.load(Ordering::SeqCst)
+                    && (ctx.is_suppressed)();
+                if suppressed {
+                    return event;
+                }
                 if !ctx.shared.recording_active.load(Ordering::SeqCst)
                     && crate::side_aware_combo::platform::dispatch_keycode(
                         keycode,
@@ -951,6 +1019,15 @@ pub(crate) mod platform {
             }
             _ => return,
         };
+        if !ctx.shared.recording_active.load(Ordering::SeqCst)
+            && (ctx.shared.shift_source.read().is_some()
+                || ctx.shared.skip_style_source.read().is_some())
+            && (ctx.is_suppressed)()
+        {
+            ctx.shared.shift_gesture.lock().invalidate();
+            ctx.shared.skip_style_gesture.lock().invalidate();
+            return;
+        }
         super::observe_shift(&ctx.shared, &ctx.tx, key, shift, down, other);
         let target =
             super::skip_style_context(&ctx.shared).map(|(_, trigger)| skip_style_key(trigger));
@@ -1001,8 +1078,20 @@ pub(crate) mod platform {
         }
 
         let keycode = unsafe { CGEventGetIntegerValueField(event, KEYBOARD_EVENT_KEYCODE) };
-        crate::side_aware_combo::platform::dispatch_keycode(keycode, true, flags, false);
-        handle_optional_modifier_trigger(
+        let suppressed = (ctx.is_suppressed)();
+        if !suppressed {
+            crate::side_aware_combo::platform::dispatch_keycode(keycode, true, flags, false);
+        } else {
+            // Allow releasing side modifiers cleanly without triggering a new press on lock screen.
+            if let Some(side) = crate::side_aware_combo::platform::side_from_keycode(keycode) {
+                if crate::side_aware_combo::platform::resolve_side_pressed_from_flags(keycode, flags)
+                    == Some(false)
+                {
+                    crate::side_aware_combo::handle_side_modifier(side, false);
+                }
+            }
+        }
+        handle_optional_modifier_trigger_guarded(
             ctx,
             keycode,
             flags,
@@ -1010,8 +1099,9 @@ pub(crate) mod platform {
             &ctx.shared.qa_trigger_held,
             HotkeyEvent::QaShortcutPressed,
             None,
+            suppressed,
         );
-        handle_optional_modifier_trigger(
+        handle_optional_modifier_trigger_guarded(
             ctx,
             keycode,
             flags,
@@ -1019,8 +1109,9 @@ pub(crate) mod platform {
             &ctx.shared.selection_polish_trigger_held,
             HotkeyEvent::SelectionPolishShortcutPressed,
             Some(HotkeyEvent::SelectionPolishShortcutReleased),
+            suppressed,
         );
-        handle_optional_modifier_trigger(
+        handle_optional_modifier_trigger_guarded(
             ctx,
             keycode,
             flags,
@@ -1028,20 +1119,38 @@ pub(crate) mod platform {
             &ctx.shared.translation_trigger_held,
             HotkeyEvent::TranslationModifierPressed,
             None,
+            suppressed,
         );
 
-        handle_dictation_trigger_flags_changed(ctx, keycode, flags, std::time::Instant::now());
+        handle_dictation_trigger_flags_changed_guarded(
+            ctx,
+            keycode,
+            flags,
+            std::time::Instant::now(),
+            suppressed,
+        );
     }
 
     fn fn_uses_tap_only_semantics(trigger: HotkeyTrigger, mode: HotkeyMode) -> bool {
         trigger == HotkeyTrigger::Fn && matches!(mode, HotkeyMode::Auto | HotkeyMode::Toggle)
     }
 
+    #[cfg(test)]
     fn handle_dictation_trigger_flags_changed(
         ctx: &CallbackContext,
         keycode: i64,
         flags: CgEventFlags,
         now: std::time::Instant,
+    ) {
+        handle_dictation_trigger_flags_changed_guarded(ctx, keycode, flags, now, false);
+    }
+
+    fn handle_dictation_trigger_flags_changed_guarded(
+        ctx: &CallbackContext,
+        keycode: i64,
+        flags: CgEventFlags,
+        now: std::time::Instant,
+        suppressed: bool,
     ) {
         let (trigger, mode) = {
             let binding = ctx.shared.binding.read();
@@ -1056,6 +1165,12 @@ pub(crate) mod platform {
         let tap_only_fn = fn_uses_tap_only_semantics(trigger, mode);
 
         if is_active && !was_held {
+            if suppressed {
+                log::debug!(
+                    "[hotkey] suppressed dictation trigger press while macOS screen is locked / loginwindow active"
+                );
+                return;
+            }
             ctx.shared.trigger_held.store(true, Ordering::SeqCst);
             let press_id = super::next_press_id();
             ctx.shared
@@ -1125,6 +1240,7 @@ pub(crate) mod platform {
         }
     }
 
+    #[allow(dead_code)]
     fn handle_optional_modifier_trigger(
         ctx: &CallbackContext,
         keycode: i64,
@@ -1133,6 +1249,28 @@ pub(crate) mod platform {
         held: &std::sync::atomic::AtomicBool,
         press_event: HotkeyEvent,
         release_event: Option<HotkeyEvent>,
+    ) {
+        handle_optional_modifier_trigger_guarded(
+            ctx,
+            keycode,
+            flags,
+            trigger,
+            held,
+            press_event,
+            release_event,
+            false,
+        );
+    }
+
+    fn handle_optional_modifier_trigger_guarded(
+        ctx: &CallbackContext,
+        keycode: i64,
+        flags: CgEventFlags,
+        trigger: Option<HotkeyTrigger>,
+        held: &std::sync::atomic::AtomicBool,
+        press_event: HotkeyEvent,
+        release_event: Option<HotkeyEvent>,
+        suppressed: bool,
     ) {
         let Some(trigger) = trigger else {
             return;
@@ -1143,6 +1281,9 @@ pub(crate) mod platform {
         let active = (flags & trigger_to_flag_mask(trigger)) != 0;
         let was_held = held.load(Ordering::SeqCst);
         if active && !was_held {
+            if suppressed {
+                return;
+            }
             held.store(true, Ordering::SeqCst);
             send_or_log(&ctx.tx, press_event);
         } else if !active && was_held {
@@ -1781,7 +1922,7 @@ pub(crate) mod platform {
                         tap: std::sync::Mutex::new(None),
                         runloop: std::sync::Mutex::new(None),
                     }),
-
+                    is_suppressed: || false,
                 },
                 rx,
                 combo_rx,
@@ -2047,6 +2188,82 @@ pub(crate) mod platform {
                 pressed_at + std::time::Duration::from_secs(1),
             );
             assert_eq!(edge_names(drain(&rx)), vec!["released"]);
+        }
+
+        #[test]
+        fn lock_screen_and_loginwindow_suppress_new_hotkey_activations_without_stranding_releases() {
+            let _monitor_guard = crate::side_aware_combo::TEST_MONITOR_LOCK.blocking_lock();
+            assert!(should_suppress_hotkey_activation(true, None));
+            assert!(should_suppress_hotkey_activation(
+                true,
+                Some("com.apple.TextEdit")
+            ));
+            assert!(should_suppress_hotkey_activation(
+                false,
+                Some("com.apple.loginwindow")
+            ));
+            assert!(!should_suppress_hotkey_activation(
+                false,
+                Some("com.apple.TextEdit")
+            ));
+            assert!(!should_suppress_hotkey_activation(false, None));
+
+            let shared = shared(HotkeyTrigger::Fn);
+            shared.binding.write().mode = HotkeyMode::Hold;
+            *shared.qa_trigger.write() = Some(HotkeyTrigger::RightCommand);
+            let (ctx, rx) = callback_context(Arc::clone(&shared));
+            let now = std::time::Instant::now();
+
+            // Pressing Fn or QA modifier while suppressed must emit nothing and leave latches unset.
+            handle_dictation_trigger_flags_changed_guarded(
+                &ctx,
+                trigger_to_keycode(HotkeyTrigger::Fn),
+                FLAG_MASK_SECONDARY_FN,
+                now,
+                true,
+            );
+            handle_optional_modifier_trigger_guarded(
+                &ctx,
+                trigger_to_keycode(HotkeyTrigger::RightCommand),
+                FLAG_MASK_COMMAND,
+                Some(HotkeyTrigger::RightCommand),
+                &ctx.shared.qa_trigger_held,
+                HotkeyEvent::QaShortcutPressed,
+                None,
+                true,
+            );
+            assert!(!shared.trigger_held.load(Ordering::SeqCst));
+            assert!(!shared.qa_trigger_held.load(Ordering::SeqCst));
+            assert!(drain(&rx).is_empty());
+
+            // If a latch was already held before lock, releasing while suppressed still clears it.
+            shared.trigger_held.store(true, Ordering::SeqCst);
+            shared.trigger_press_id.store(99, Ordering::SeqCst);
+            handle_dictation_trigger_flags_changed_guarded(
+                &ctx,
+                trigger_to_keycode(HotkeyTrigger::Fn),
+                0,
+                now + std::time::Duration::from_millis(200),
+                true,
+            );
+            assert!(!shared.trigger_held.load(Ordering::SeqCst));
+            assert_eq!(edge_names(drain(&rx)), vec!["released"]);
+
+            // Verify tap_callback itself suppresses FLAGS_CHANGED and KEY_DOWN when locked.
+            fn always_locked() -> bool {
+                true
+            }
+            let shared2 = self::shared(HotkeyTrigger::LeftOption);
+            let (mut ctx2, rx2, _) = callback_context_with_combo(Arc::clone(&shared2));
+            ctx2.is_suppressed = always_locked;
+            pass_event(
+                &ctx2,
+                FLAGS_CHANGED,
+                trigger_to_keycode(HotkeyTrigger::LeftOption) as u16,
+                FLAG_MASK_ALTERNATE | 0x20,
+            );
+            assert!(!shared2.trigger_held.load(Ordering::SeqCst));
+            assert!(drain(&rx2).is_empty());
         }
     }
 }

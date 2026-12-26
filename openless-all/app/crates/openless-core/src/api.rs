@@ -2690,6 +2690,24 @@ fn recording_history_entry(
         crate::shared_types::PipelineMode::Deepseek => "deepseek",
         crate::shared_types::PipelineMode::Multimodal => "multimodal",
     };
+    let (asr_provider, asr_model, llm_provider, llm_model) = match context.pipeline_mode {
+        crate::shared_types::PipelineMode::Multimodal => (
+            None,
+            None,
+            Some(context.omni.provider_id.clone()),
+            context.omni.model.clone().or_else(|| {
+                crate::provider_rules::default_omni_model(&context.omni.provider_type)
+                    .map(str::to_string)
+            }),
+        ),
+        crate::shared_types::PipelineMode::Traditional
+        | crate::shared_types::PipelineMode::Deepseek => (
+            Some(context.asr.provider_id.clone()),
+            context.asr.model.clone(),
+            None,
+            None,
+        ),
+    };
     DictationSession {
         id: session_id.to_string(),
         created_at,
@@ -2708,10 +2726,10 @@ fn recording_history_entry(
         duration_ms: None,
         dictionary_entry_count: None,
         has_audio_recording: Some(context.recording.archive_enabled),
-        asr_provider: Some(context.asr.provider_id.clone()),
-        asr_model: context.asr.model.clone(),
-        llm_provider: None,
-        llm_model: None,
+        asr_provider,
+        asr_model,
+        llm_provider,
+        llm_model,
         pipeline_mode: Some(pipeline_mode.into()),
         asr_ms: None,
         polish_ms: None,
@@ -3372,8 +3390,18 @@ impl HistoryProviderAttribution {
             crate::shared_types::PipelineMode::Multimodal => Self {
                 asr_provider: None,
                 asr_model: None,
-                llm_provider: Some(context.omni.provider_id.clone()),
-                llm_model: context.omni.model.clone(),
+                llm_provider: Some(
+                    llm_call_label
+                        .map(|label| label.provider.clone())
+                        .unwrap_or_else(|| context.omni.provider_id.clone()),
+                ),
+                llm_model: llm_call_label
+                    .and_then(|label| (!label.model.trim().is_empty()).then(|| label.model.clone()))
+                    .or_else(|| context.omni.model.clone())
+                    .or_else(|| {
+                        crate::provider_rules::default_omni_model(&context.omni.provider_type)
+                            .map(str::to_string)
+                    }),
                 asr_ms: None,
                 polish_ms,
             },
@@ -19898,6 +19926,63 @@ mod tests {
         assert_eq!(entry.asr_ms, None);
         assert_eq!(entry.llm_provider.as_deref(), Some("omni-failure-channel"));
         assert_eq!(entry.polish_ms, Some(600));
+
+        let _ = crate::fs_ops::remove_dir_all(data_dir);
+    }
+
+    #[tokio::test]
+    async fn multimodal_failure_with_default_model_records_dashscope_provider_and_default_model() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "openless-core-dashscope-failure-history-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let backend = OpenLessBackend::new(
+            BackendConfig {
+                data_dir: data_dir.clone(),
+                ..BackendConfig::default()
+            },
+            BackendDependencies {
+                host_actions: Arc::new(FakeHost::default()),
+                text_inserter: Arc::new(crate::testing::FixtureTextInserter::with_outcome(
+                    InsertOutcome::Inserted,
+                )),
+                dictation_engine: Arc::new(PolishMetadataFailingEngine),
+                task_spawner: Arc::new(TokioTaskSpawner),
+                credential_store: Arc::new(crate::credentials::InMemoryCredentialStore::default()),
+                services: crate::domains::BackendServices::unsupported(),
+                local_asr_runtime: None,
+                voice_activation_runtime: None,
+                marketplace_config: None,
+                selection_runtime: None,
+                selection_polisher: None,
+                qa_runtime: None,
+            },
+        )
+        .unwrap();
+        let mut preferences = backend.get_preferences();
+        preferences.multimodal_pipeline_enabled = true;
+        preferences.pipeline_mode = crate::shared_types::PipelineMode::Multimodal;
+        preferences.active_omni_provider = "dashscope-realtime".into();
+        backend.set_preferences(preferences).unwrap();
+        backend
+            .set_active_provider(ProviderSlot::Omni, "custom".to_string())
+            .await
+            .unwrap();
+        backend.start().await.unwrap();
+
+        backend.start_dictation().await.unwrap();
+        backend.stop_dictation().await.unwrap_err();
+
+        let history = backend.list_history().unwrap();
+        let entry = &history[0];
+        assert_eq!(entry.pipeline_mode.as_deref(), Some("multimodal"));
+        assert_eq!(entry.asr_provider, None);
+        assert_eq!(entry.asr_model, None);
+        assert_eq!(entry.llm_provider.as_deref(), Some("dashscope-realtime"));
+        assert_eq!(
+            entry.llm_model.as_deref(),
+            crate::provider_rules::default_omni_model("dashscope-realtime")
+        );
 
         let _ = crate::fs_ops::remove_dir_all(data_dir);
     }

@@ -160,6 +160,82 @@ impl Default for TextInserter {
     }
 }
 
+struct PendingRestore {
+    generation: u64,
+    receipt: owned_clipboard::Receipt,
+    snapshot: owned_clipboard::PasteboardSnapshot,
+}
+
+static PENDING_RESTORE: parking_lot::Mutex<Option<PendingRestore>> =
+    parking_lot::Mutex::new(None);
+static NEXT_RESTORE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+const DEFERRED_RESTORE_DELAY: std::time::Duration = std::time::Duration::from_millis(750);
+const MATERIAL_CONSUMPTION_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+const SECURE_INPUT_RETRY_COUNT: usize = 3;
+const SECURE_INPUT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(40);
+
+fn take_pending_restore_if_owned() -> Option<owned_clipboard::PasteboardSnapshot> {
+    let pending = PENDING_RESTORE.lock().take()?;
+    if owned_clipboard::owns(&pending.receipt) {
+        Some(pending.snapshot)
+    } else {
+        None
+    }
+}
+
+fn cancel_pending_restore_state() {
+    PENDING_RESTORE.lock().take();
+}
+
+fn schedule_restore_worker(
+    receipt: owned_clipboard::Receipt,
+    snapshot: owned_clipboard::PasteboardSnapshot,
+) {
+    let generation = NEXT_RESTORE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *PENDING_RESTORE.lock() = Some(PendingRestore {
+        generation,
+        receipt,
+        snapshot,
+    });
+    if let Err(error) = std::thread::Builder::new()
+        .name("openless-clipboard-restore".into())
+        .spawn(move || {
+            std::thread::sleep(DEFERRED_RESTORE_DELAY);
+            let _delivery = clipboard_delivery::lock();
+            let pending = {
+                let mut slot = PENDING_RESTORE.lock();
+                if slot
+                    .as_ref()
+                    .is_some_and(|pending| pending.generation == generation)
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            let Some(pending) = pending else {
+                return;
+            };
+            if !owned_clipboard::owns(&pending.receipt) {
+                return;
+            }
+            let own_write = crate::dictation_references::self_write();
+            match owned_clipboard::restore_snapshot_if_current(&pending.snapshot, &pending.receipt)
+            {
+                Ok(true) => own_write.commit_revision(clipboard_sequence()),
+                Ok(false) => {}
+                Err(error) => {
+                    log::warn!("[insertion] deferred clipboard restore failed: {error}");
+                }
+            }
+        })
+    {
+        log::warn!("[insertion] failed to spawn deferred clipboard restore: {error}");
+    }
+}
+
 struct NativeClipboardDelivery {
     clipboard: arboard::Clipboard,
     shortcut: PasteShortcut,
@@ -249,7 +325,67 @@ impl clipboard_delivery::ClipboardDelivery for NativeClipboardDelivery {
     }
 
     fn wait_for_consumption(&mut self) {
-        std::thread::sleep(std::time::Duration::from_millis(750));
+        std::thread::sleep(MATERIAL_CONSUMPTION_DELAY);
+    }
+
+    fn wait_for_confirmation(&mut self) {
+        std::thread::sleep(MATERIAL_CONSUMPTION_DELAY);
+    }
+
+    fn backup_snapshot(&mut self) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+        if let Some(snapshot) = take_pending_restore_if_owned() {
+            return Ok(Some(Box::new(snapshot)));
+        }
+        owned_clipboard::backup_snapshot()
+            .map(|snapshot| Some(Box::new(snapshot) as Box<dyn std::any::Any + Send>))
+    }
+
+    fn restore_snapshot_if_revision(
+        &mut self,
+        snapshot: Box<dyn std::any::Any + Send>,
+        expected: Option<u64>,
+    ) -> Result<bool, String> {
+        let Ok(snapshot) = snapshot.downcast::<owned_clipboard::PasteboardSnapshot>() else {
+            return Ok(false);
+        };
+        let Some(receipt) = self.receipt.as_ref() else {
+            return Ok(false);
+        };
+        if expected.is_some_and(|rev| rev != receipt.revision) {
+            return Ok(false);
+        }
+        let own_write = crate::dictation_references::self_write();
+        let restored = owned_clipboard::restore_snapshot_if_current(&snapshot, receipt)?;
+        if restored {
+            own_write.commit_revision(clipboard_sequence());
+        }
+        Ok(restored)
+    }
+
+    fn schedule_deferred_restore(
+        &mut self,
+        snapshot: Box<dyn std::any::Any + Send>,
+        expected: Option<u64>,
+    ) -> bool {
+        let Ok(snapshot) = snapshot.downcast::<owned_clipboard::PasteboardSnapshot>() else {
+            return false;
+        };
+        let Some(receipt) = self.receipt.clone() else {
+            return false;
+        };
+        if expected.is_some_and(|rev| rev != receipt.revision) || !owned_clipboard::owns(&receipt) {
+            return false;
+        }
+        schedule_restore_worker(receipt, *snapshot);
+        true
+    }
+
+    fn cancel_pending_restore(&mut self) {
+        cancel_pending_restore_state();
+    }
+
+    fn skips_sync_consumption_wait(&self) -> bool {
+        true
     }
 }
 
@@ -292,10 +428,35 @@ fn simulate_macos_paste_with<P>(
 where
     P: FnOnce() -> Result<(), String>,
 {
+    simulate_macos_paste_with_retry(
+        accessibility_granted,
+        || secure_input_active,
+        |_| {},
+        post_cmd_v,
+    )
+}
+
+fn simulate_macos_paste_with_retry<P>(
+    accessibility_granted: bool,
+    mut is_secure_input: impl FnMut() -> bool,
+    mut sleep: impl FnMut(std::time::Duration),
+    post_cmd_v: P,
+) -> Result<(), String>
+where
+    P: FnOnce() -> Result<(), String>,
+{
     if !accessibility_granted {
+        log::warn!("[insertion] copiedFallback: accessibility permission is not granted");
         return Err("accessibility permission is not granted".into());
     }
-    if secure_input_active {
+    if is_secure_input() {
+        for _ in 0..SECURE_INPUT_RETRY_COUNT {
+            sleep(SECURE_INPUT_RETRY_DELAY);
+            if !is_secure_input() {
+                return post_cmd_v();
+            }
+        }
+        log::warn!("[insertion] copiedFallback: secure input remained active after transient retry");
         return Err("secure input is active".into());
     }
     post_cmd_v()
@@ -304,6 +465,7 @@ where
 struct MacosSelectionClipboardCapture {
     clipboard: arboard::Clipboard,
     restored_sequence: Option<u64>,
+    backup_snapshot: Option<owned_clipboard::PasteboardSnapshot>,
 }
 
 impl MacosSelectionClipboardCapture {
@@ -311,6 +473,7 @@ impl MacosSelectionClipboardCapture {
         Ok(Self {
             clipboard: arboard::Clipboard::new().map_err(|error| error.to_string())?,
             restored_sequence: None,
+            backup_snapshot: None,
         })
     }
 
@@ -329,6 +492,8 @@ impl openless_desktop_host::selection::clipboard_capture::ClipboardCapture
     type Error = String;
 
     fn backup_text(&mut self) -> Result<Option<String>, Self::Error> {
+        self.backup_snapshot = take_pending_restore_if_owned()
+            .or_else(|| owned_clipboard::backup_snapshot().ok());
         self.read_text()
     }
 
@@ -372,6 +537,16 @@ impl openless_desktop_host::selection::clipboard_capture::ClipboardCapture
     }
 
     fn restore_text_if_current(&mut self, text: &str, expected: u64) -> bool {
+        if let Some(snapshot) = self.backup_snapshot.take() {
+            let own_write = crate::dictation_references::self_write();
+            if let Ok(true) = owned_clipboard::restore_snapshot_if_sequence(&snapshot, expected) {
+                let seq = clipboard_sequence();
+                own_write.commit_revision(seq);
+                self.restored_sequence = seq;
+                return true;
+            }
+            return false;
+        }
         match owned_clipboard::write_text(text, Some(expected)) {
             Ok(receipt) => {
                 crate::dictation_references::self_write().commit_revision(Some(receipt.revision));
@@ -417,12 +592,13 @@ fn simulate_copy() -> Result<(), String> {
 }
 
 fn simulate_paste() -> Result<(), String> {
-    simulate_macos_paste_with(
+    simulate_macos_paste_with_retry(
         matches!(
             crate::permissions::check_accessibility(),
             crate::permissions::PermissionStatus::Granted
         ),
-        crate::unicode_keystroke::is_secure_input_enabled(),
+        crate::unicode_keystroke::is_secure_input_enabled,
+        std::thread::sleep,
         macos::post_cmd_v,
     )
 }
@@ -628,5 +804,122 @@ mod tests {
         assert_eq!(status, InsertStatus::CopiedFallback);
         assert_eq!(board.paste_calls, 0);
         assert_eq!(board.text.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn transient_secure_input_retry_succeeds_without_copied_fallback() {
+        let mut checks = 0usize;
+        let mut sleeps = 0usize;
+        let mut posted = false;
+        let result = simulate_macos_paste_with_retry(
+            true,
+            || {
+                checks += 1;
+                checks < 3
+            },
+            |_| sleeps += 1,
+            || {
+                posted = true;
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(()));
+        assert!(posted);
+        assert_eq!(sleeps, 2);
+    }
+
+    #[test]
+    fn deferred_restore_skips_sync_750ms_blocking_and_inherits_original_snapshot() {
+        struct NonBlockingClipboard {
+            text: Option<String>,
+            snapshot: String,
+            seq: u64,
+            waited: bool,
+            scheduled: Vec<(String, Option<u64>)>,
+        }
+        impl clipboard_delivery::ClipboardDelivery for NonBlockingClipboard {
+            fn text(&mut self) -> Result<Option<String>, String> {
+                Ok(self.text.clone())
+            }
+            fn set_text(&mut self, text: &str) -> Result<(), String> {
+                self.text = Some(text.to_string());
+                self.seq += 1;
+                Ok(())
+            }
+            fn sequence(&self) -> Option<u64> {
+                Some(self.seq)
+            }
+            fn paste(&mut self) -> Result<(), clipboard_delivery::DispatchError> {
+                Ok(())
+            }
+            fn wait_for_consumption(&mut self) {
+                self.waited = true;
+            }
+            fn backup_snapshot(
+                &mut self,
+            ) -> Result<Option<Box<dyn std::any::Any + Send>>, String> {
+                Ok(Some(Box::new(self.snapshot.clone())))
+            }
+            fn schedule_deferred_restore(
+                &mut self,
+                snapshot: Box<dyn std::any::Any + Send>,
+                expected: Option<u64>,
+            ) -> bool {
+                let snap = snapshot.downcast::<String>().unwrap();
+                self.scheduled.push((*snap, expected));
+                true
+            }
+            fn skips_sync_consumption_wait(&self) -> bool {
+                true
+            }
+        }
+
+        let mut board = NonBlockingClipboard {
+            text: Some("orig".into()),
+            snapshot: "rich-png-snapshot".into(),
+            seq: 5,
+            waited: false,
+            scheduled: Vec::new(),
+        };
+        let status = clipboard_delivery::insert_with(&mut board, "dictated", true, None, || true);
+        assert_eq!(status, InsertStatus::PasteSent);
+        assert!(!board.waited, "must not synchronously sleep 750ms on paste");
+        assert_eq!(board.scheduled, vec![("rich-png-snapshot".into(), Some(6))]);
+
+        // Also verify real macOS pending restore inheritance preserves original screenshot across back-to-back dictations.
+        let _lock = clipboard_delivery::lock();
+        cancel_pending_restore_state();
+        let original = owned_clipboard::PasteboardSnapshot {
+            items: vec![owned_clipboard::PasteboardItemSnapshot {
+                entries: vec![("public.png".into(), b"png-bytes".to_vec())],
+            }],
+        };
+        let seed = owned_clipboard::write_text("seed", None).unwrap();
+        assert!(owned_clipboard::restore_snapshot_if_current(&original, &seed).unwrap());
+        let mut delivery1 = NativeClipboardDelivery::new(PasteShortcut::CtrlV).unwrap();
+        let snap1 = clipboard_delivery::ClipboardDelivery::backup_snapshot(&mut delivery1)
+            .unwrap()
+            .unwrap();
+        assert!(clipboard_delivery::ClipboardDelivery::set_text_if_revision(
+            &mut delivery1,
+            "first dictation",
+            None
+        )
+        .unwrap());
+        let seq1 = clipboard_delivery::ClipboardDelivery::owned_sequence(&delivery1);
+        assert!(clipboard_delivery::ClipboardDelivery::schedule_deferred_restore(
+            &mut delivery1,
+            snap1,
+            seq1,
+        ));
+
+        let mut delivery2 = NativeClipboardDelivery::new(PasteShortcut::CtrlV).unwrap();
+        let snap2 = clipboard_delivery::ClipboardDelivery::backup_snapshot(&mut delivery2)
+            .unwrap()
+            .unwrap()
+            .downcast::<owned_clipboard::PasteboardSnapshot>()
+            .unwrap();
+        assert_eq!(*snap2, original);
+        cancel_pending_restore_state();
     }
 }

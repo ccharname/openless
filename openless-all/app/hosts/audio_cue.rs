@@ -33,13 +33,51 @@ const START: [CueTone; 2] = [
     },
 ];
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static SUPPRESS_NEXT_START_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
+const CAPTURE_CUE_DEDUP_WINDOW: Duration = Duration::from_secs(3);
 
 pub fn stop() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
+    *SUPPRESS_NEXT_START_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn play_start() {
     play(START);
+}
+
+#[allow(dead_code)]
+pub fn play_start_before_mute() {
+    arm_capture_cue_dedup(Instant::now(), CAPTURE_CUE_DEDUP_WINDOW);
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Err(error) = output(&START, generation) {
+        log::debug!("[audio-cue] {error}");
+    }
+}
+
+#[allow(dead_code)]
+pub fn play_start_after_capture() {
+    if consume_capture_cue_dedup(Instant::now()) {
+        return;
+    }
+    play_start();
+}
+
+fn arm_capture_cue_dedup(now: Instant, window: Duration) {
+    *SUPPRESS_NEXT_START_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(now + window);
+}
+
+fn consume_capture_cue_dedup(now: Instant) -> bool {
+    let mut guard = SUPPRESS_NEXT_START_UNTIL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(until) = guard.take() else {
+        return false;
+    };
+    now <= until
 }
 
 pub(super) fn play(tones: impl AsRef<[CueTone]> + Send + 'static) {
@@ -198,5 +236,20 @@ mod tests {
         assert_eq!(pcm[0], 0.0);
         assert!(pcm.last().unwrap().abs() < 0.001);
         assert_eq!(samples(&START, 44_100).len(), 11_687);
+    }
+
+    #[test]
+    fn capture_cue_dedup_suppresses_once_within_window_and_clears_on_stop() {
+        let now = Instant::now();
+        arm_capture_cue_dedup(now, Duration::from_secs(3));
+        assert!(consume_capture_cue_dedup(now + Duration::from_millis(200)));
+        assert!(!consume_capture_cue_dedup(now + Duration::from_millis(300)));
+
+        arm_capture_cue_dedup(now, Duration::from_secs(3));
+        stop();
+        assert!(!consume_capture_cue_dedup(now + Duration::from_millis(10)));
+
+        arm_capture_cue_dedup(now, Duration::from_millis(50));
+        assert!(!consume_capture_cue_dedup(now + Duration::from_millis(100)));
     }
 }

@@ -76,7 +76,12 @@ pub fn deliver(
 ) -> InsertStatus {
     let _delivery = clipboard_delivery::lock();
     if !target.before() { return InsertStatus::NotRequested; }
-    let previous = clipboard.text().ok().flatten();
+    let previous_snapshot = clipboard.backup_snapshot().ok().flatten();
+    let previous = if previous_snapshot.is_none() {
+        clipboard.text().ok().flatten()
+    } else {
+        None
+    };
     let mut dispatched = false;
     let mut last_receipt = None;
     for (index, part) in parts.iter().enumerate() {
@@ -169,7 +174,15 @@ pub fn deliver(
         }
     }
     if restore_after_paste && clipboard.owns_write(last_receipt) {
-        if let Some(previous) = previous { let _ = clipboard.set_text_if_revision(&previous, last_receipt); }
+        if let Some(snapshot) = previous_snapshot {
+            if clipboard.skips_sync_consumption_wait() {
+                let _ = clipboard.schedule_deferred_restore(snapshot, last_receipt);
+            } else {
+                let _ = clipboard.restore_snapshot_if_revision(snapshot, last_receipt);
+            }
+        } else if let Some(previous) = previous {
+            let _ = clipboard.set_text_if_revision(&previous, last_receipt);
+        }
     }
     if dispatched { InsertStatus::PasteSent } else { InsertStatus::Failed }
 }

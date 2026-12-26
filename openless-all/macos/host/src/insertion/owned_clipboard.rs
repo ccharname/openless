@@ -9,6 +9,16 @@ mod macos;
 use macos as native;
 
 pub(crate) const MARKER: &str = "com.openless.owned-clipboard";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteboardItemSnapshot {
+    pub entries: Vec<(String, Vec<u8>)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PasteboardSnapshot {
+    pub items: Vec<PasteboardItemSnapshot>,
+}
 #[derive(Clone)]
 pub(crate) struct Receipt {
     pub revision: u64,
@@ -68,4 +78,19 @@ pub(crate) fn owns(receipt: &Receipt) -> bool {
 }
 pub(crate) fn is_own_offer() -> bool {
     native::is_own_offer()
+}
+pub(crate) fn backup_snapshot() -> Result<PasteboardSnapshot, String> {
+    native::backup_snapshot()
+}
+pub(crate) fn restore_snapshot_if_current(
+    snapshot: &PasteboardSnapshot,
+    receipt: &Receipt,
+) -> Result<bool, String> {
+    native::restore_snapshot_if_current(snapshot, receipt)
+}
+pub(crate) fn restore_snapshot_if_sequence(
+    snapshot: &PasteboardSnapshot,
+    expected: u64,
+) -> Result<bool, String> {
+    native::restore_snapshot_if_sequence(snapshot, expected)
 }
