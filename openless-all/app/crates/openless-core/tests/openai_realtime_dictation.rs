@@ -140,7 +140,11 @@ async fn native_openai_realtime_records_before_setup_and_reuses_shared_insertion
             &mut socket,
             json!({"type":"response.done", "response":{"status":"completed", "output":[{
                 "type":"message", "content":[{"type":"output_text", "text":SPOKEN_RESULT}]
-            }]}}),
+            }], "usage":{
+                "input_tokens": 120,
+                "output_tokens": 25,
+                "input_token_details": {"cached_tokens": 40, "audio_tokens": 80, "text_tokens": 40}
+            }}}),
         )
         .await;
         match within(socket.next()).await {
@@ -157,6 +161,12 @@ async fn native_openai_realtime_records_before_setup_and_reuses_shared_insertion
     let store = credentials(&endpoint).await;
     let data_dir =
         std::env::temp_dir().join(format!("openless-native-realtime-{}", SessionId::new()));
+    let ledger = Arc::new(
+        openless_core::usage_ledger::UsageLedger::open(data_dir.join("service-usage.json"))
+            .unwrap(),
+    );
+    let usage_recorder =
+        Arc::new(openless_core::usage_ledger::UsageRecorder::start(ledger).unwrap());
     let backend = Arc::new(
         OpenLessBackend::new(
             BackendConfig {
@@ -164,13 +174,16 @@ async fn native_openai_realtime_records_before_setup_and_reuses_shared_insertion
                 ..BackendConfig::default()
             },
             BackendDependencies {
-                dictation_engine: Arc::new(SharedOmniDictationEngine::new(
-                    store.clone(),
-                    Arc::new(FixtureAudioRecorder::new(
-                        vec![vec![42; 32_000]],
-                        Vec::new(),
-                    )),
-                )),
+                dictation_engine: Arc::new(
+                    SharedOmniDictationEngine::new(
+                        store.clone(),
+                        Arc::new(FixtureAudioRecorder::new(
+                            vec![vec![42; 32_000]],
+                            Vec::new(),
+                        )),
+                    )
+                    .with_usage_recorder(usage_recorder.clone()),
+                ),
                 credential_store: store,
                 text_inserter: Arc::new(FixtureTextInserter::with_outcome(InsertOutcome::Inserted)),
                 ..BackendDependencies::unsupported()
@@ -216,6 +229,31 @@ async fn native_openai_realtime_records_before_setup_and_reuses_shared_insertion
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].final_text, SIMPLIFIED);
     assert!(history[0].error_code.is_none());
+    let (usage_records, usage_failures) = usage_recorder.snapshot().unwrap();
+    assert_eq!(usage_failures, 0);
+    assert_eq!(usage_records.len(), 1);
+    assert_eq!(
+        usage_records[0].kind,
+        openless_core::usage_ledger::ServiceKind::Multimodal
+    );
+    assert_eq!(
+        usage_records[0].purpose,
+        openless_core::usage_ledger::ServicePurpose::Dictation
+    );
+    assert_eq!(
+        usage_records[0].outcome,
+        openless_core::usage_ledger::ServiceOutcome::Succeeded
+    );
+    assert_eq!(usage_records[0].provider.as_deref(), Some(PROVIDER));
+    assert_eq!(usage_records[0].model.as_deref(), Some(MODEL));
+    assert_eq!(usage_records[0].audio_ms, Some(1_000));
+    assert_eq!(usage_records[0].input_tokens, Some(120));
+    assert_eq!(usage_records[0].output_tokens, Some(25));
+    assert_eq!(usage_records[0].cached_input_tokens, Some(40));
+    assert_eq!(
+        usage_records[0].input_accounting,
+        Some(openless_core::usage_ledger::CacheInputAccounting::Inclusive)
+    );
     let mut final_count = 0;
     while let Ok(event) = events.try_recv() {
         match event.kind {

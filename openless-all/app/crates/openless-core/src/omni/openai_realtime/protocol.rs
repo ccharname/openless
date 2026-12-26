@@ -200,20 +200,23 @@ pub(super) fn final_text(response: &Value, accumulated: &str) -> Result<String, 
         && !accumulated.trim().is_empty()
         && provided.trim() != accumulated.trim()
     {
-        return Err(LLMError::ParseError(
-            "Realtime final text did not match the streamed response".into(),
-        ));
+        log::warn!(
+            "[realtime] response.done text differed from streamed/snapshot text (accumulated_chars={}, provided_chars={}); preferring authoritative response.done",
+            accumulated.trim().chars().count(),
+            provided.trim().chars().count(),
+        );
     }
     let text = if provided.trim().is_empty() {
         accumulated.to_owned()
     } else {
         provided
     };
-    if text.trim().is_empty() {
+    let sanitized = crate::streaming_insert::strip_dictation_prompt_leak(&text);
+    if sanitized.trim().is_empty() {
         return Err(LLMError::InvalidResponse {
             status: 200,
             body: "Realtime returned no text".into(),
         });
     }
-    Ok(text.trim().to_owned())
+    Ok(sanitized.trim().to_owned())
 }

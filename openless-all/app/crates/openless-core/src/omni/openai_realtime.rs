@@ -37,6 +37,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+const SPEECH_FRAME_BYTES: usize = 320; // 10 ms at 16 kHz mono PCM16
+const SPEECH_ACTIVE_RMS_DBFS: f32 = -41.0; // Above -44 dBFS room noise floor
+const SPEECH_ACTIVE_FRAMES_MIN: usize = 8; // >= 80 ms active speech
+const SPEECH_BURST_RMS_DBFS: f32 = -32.0; // Short crisp utterances like "好" / "对"
+const SPEECH_BURST_PEAK_DBFS: f32 = -28.0;
+const SPEECH_BURST_FRAMES_MIN: usize = 5; // >= 50 ms voiced core
+
+pub(crate) type RealtimeUsageObserver =
+    Arc<dyn Fn(uuid::Uuid, crate::usage_ledger::ReportedTokens) + Send + Sync>;
+
 /// Realtime-specific input contract, layered below the user's existing style and
 /// language preferences rather than replacing them with an application-specific style.
 pub(crate) fn dictation_audio_instruction() -> &'static str {
@@ -107,17 +117,111 @@ enum Command {
     },
 }
 
+struct SpeechGate {
+    frame_buf: Vec<u8>,
+    active_frames: usize,
+    burst_frames: usize,
+    max_rms_dbfs: f32,
+    max_peak_dbfs: f32,
+}
+
+impl Default for SpeechGate {
+    fn default() -> Self {
+        Self {
+            frame_buf: Vec::with_capacity(SPEECH_FRAME_BYTES),
+            active_frames: 0,
+            burst_frames: 0,
+            max_rms_dbfs: -120.0,
+            max_peak_dbfs: -120.0,
+        }
+    }
+}
+
+impl SpeechGate {
+    fn push(&mut self, pcm: &[u8]) {
+        if self.frame_buf.is_empty() {
+            let full = (pcm.len() / SPEECH_FRAME_BYTES) * SPEECH_FRAME_BYTES;
+            for frame in pcm[..full].chunks_exact(SPEECH_FRAME_BYTES) {
+                self.analyze_frame(frame);
+            }
+            self.frame_buf.extend_from_slice(&pcm[full..]);
+            return;
+        }
+        self.frame_buf.extend_from_slice(pcm);
+        let full = (self.frame_buf.len() / SPEECH_FRAME_BYTES) * SPEECH_FRAME_BYTES;
+        if full > 0 {
+            for idx in (0..full).step_by(SPEECH_FRAME_BYTES) {
+                let (rms_db, peak_db) = frame_levels_dbfs(&self.frame_buf[idx..idx + SPEECH_FRAME_BYTES]);
+                self.record_frame_levels(rms_db, peak_db);
+            }
+            self.frame_buf.drain(..full);
+        }
+    }
+
+    fn analyze_frame(&mut self, frame: &[u8]) {
+        let (rms_db, peak_db) = frame_levels_dbfs(frame);
+        self.record_frame_levels(rms_db, peak_db);
+    }
+
+    fn record_frame_levels(&mut self, rms_db: f32, peak_db: f32) {
+        if rms_db > self.max_rms_dbfs {
+            self.max_rms_dbfs = rms_db;
+        }
+        if peak_db > self.max_peak_dbfs {
+            self.max_peak_dbfs = peak_db;
+        }
+        if rms_db >= SPEECH_ACTIVE_RMS_DBFS {
+            self.active_frames += 1;
+        }
+        if rms_db >= SPEECH_BURST_RMS_DBFS && peak_db >= SPEECH_BURST_PEAK_DBFS {
+            self.burst_frames += 1;
+        }
+    }
+
+    fn has_speech(&mut self) -> bool {
+        if self.frame_buf.len() >= SPEECH_FRAME_BYTES / 2 {
+            let tail = std::mem::take(&mut self.frame_buf);
+            self.analyze_frame(&tail);
+        }
+        self.active_frames >= SPEECH_ACTIVE_FRAMES_MIN
+            || self.burst_frames >= SPEECH_BURST_FRAMES_MIN
+    }
+}
+
+fn frame_levels_dbfs(frame: &[u8]) -> (f32, f32) {
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f64;
+    let mut count = 0_usize;
+    for pair in frame.chunks_exact(2) {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]) as f64 / 32768.0;
+        let abs = sample.abs();
+        if abs > peak {
+            peak = abs;
+        }
+        sum_sq += sample * sample;
+        count += 1;
+    }
+    if count == 0 {
+        return (-120.0, -120.0);
+    }
+    let rms = (sum_sq / count as f64).sqrt();
+    let rms_db = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 } as f32;
+    let peak_db = if peak > 1e-6 { 20.0 * peak.log10() } else { -120.0 } as f32;
+    (rms_db, peak_db)
+}
+
 struct AudioState {
     sender: Option<mpsc::Sender<Command>>,
     pending: Vec<u8>,
     bytes: usize,
-    silence: bool,
+    speech_gate: SpeechGate,
     text_input: bool,
 }
 
 pub struct OpenAIRealtime {
     config: OmniConfig,
     task_spawner: Arc<dyn TaskSpawner>,
+    usage_observer: Option<RealtimeUsageObserver>,
 }
 
 impl OpenAIRealtime {
@@ -133,7 +237,26 @@ impl OpenAIRealtime {
         Self {
             config,
             task_spawner,
+            usage_observer: None,
         }
+    }
+
+    pub(crate) fn set_usage_observer(&mut self, observer: RealtimeUsageObserver) {
+        self.usage_observer = Some(observer);
+    }
+
+    pub(crate) fn usage_metadata(&self) -> (String, String) {
+        let protocol = match self.config.provider_id.trim() {
+            crate::provider_rules::DASHSCOPE_REALTIME_OMNI_PROVIDER_ID => "dashscope_realtime",
+            crate::provider_rules::DASHSCOPE_REALTIME_LEGACY_OMNI_PROVIDER_ID => {
+                "dashscope_realtime_legacy"
+            }
+            _ => "openai_realtime",
+        };
+        (
+            crate::prompt_cache::service_id(&self.config.base_url).into(),
+            protocol.into(),
+        )
     }
 
     pub(crate) async fn connect(
@@ -169,7 +292,7 @@ impl OpenAIRealtime {
             sender: Some(sender),
             pending: Vec::new(),
             bytes: 0,
-            silence: true,
+            speech_gate: SpeechGate::default(),
             text_input: !user_text.trim().is_empty(),
         }));
         let provider = Arc::new(OpenAIRealtimeSession {
@@ -180,6 +303,7 @@ impl OpenAIRealtime {
         let config = self.config.clone();
         let instructions = instructions.to_owned();
         let user_text = user_text.to_owned();
+        let usage_observer = self.usage_observer.clone();
         self.task_spawner.spawn(Box::pin(async move {
             let connected = tokio::select! {
                 biased;
@@ -189,7 +313,16 @@ impl OpenAIRealtime {
             };
             match connected {
                 Ok(mut socket) => {
-                    let result = session::run(&mut socket, profile, receiver, cancelled, partials).await;
+                    let result = session::run(
+                        &mut socket,
+                        profile,
+                        &instructions,
+                        receiver,
+                        cancelled,
+                        partials,
+                        usage_observer,
+                    )
+                    .await;
                     release_audio_queue(&audio);
                     let _ = result_tx.send(result);
                     // Release text before best-effort cleanup; a slow close handshake
@@ -341,8 +474,18 @@ impl OpenAIRealtimeSession {
                 if !audio.pending.len().is_multiple_of(2) {
                     self.fail("OpenAI Realtime received an incomplete PCM sample");
                 } else if (audio.bytes == 0 && !audio.text_input)
-                    || (audio.bytes > 0 && (audio.bytes < 3_200 || audio.silence))
+                    || (audio.bytes > 0 && (audio.bytes < 3_200 || !audio.speech_gate.has_speech()))
                 {
+                    if audio.bytes > 0 {
+                        log::info!(
+                            "[realtime] local silence gate rejected audio (bytes={}, active_frames={}, burst_frames={}, max_rms_dbfs={:.1}, max_peak_dbfs={:.1})",
+                            audio.bytes,
+                            audio.speech_gate.active_frames,
+                            audio.speech_gate.burst_frames,
+                            audio.speech_gate.max_rms_dbfs,
+                            audio.speech_gate.max_peak_dbfs,
+                        );
+                    }
                     self.fail("OpenAI Realtime recording is too short or contains no audio");
                 } else {
                     let tail = std::mem::take(&mut audio.pending);
@@ -402,7 +545,7 @@ impl AudioConsumer for OpenAIRealtimeSession {
             return;
         }
         audio.bytes += pcm.len();
-        audio.silence &= pcm.iter().all(|byte| *byte == 0);
+        audio.speech_gate.push(pcm);
         for chunk in pcm.chunks(CHUNK_BYTES) {
             audio.pending.extend_from_slice(chunk);
             if audio.pending.len() >= CHUNK_BYTES {

@@ -9,12 +9,14 @@ use tokio::time::Instant;
 
 use super::super::OmniConfig;
 use super::{
-    pcm::Resampler, protocol, transport, wire::Profile, Command, FINISH_TIMEOUT, WRITE_TIMEOUT,
+    pcm::Resampler, protocol, transport, wire::Profile, Command, RealtimeUsageObserver,
+    FINISH_TIMEOUT, WRITE_TIMEOUT,
 };
 use crate::asr::RawTranscript;
 use crate::omni::realtime_options::RealtimeReasoningEffort;
 use crate::polish::LLMError;
 use crate::ports::{TextStreamChunk, TextStreamSink};
+use crate::usage_ledger::ReportedTokens;
 
 pub(super) async fn connect(
     config: &OmniConfig,
@@ -66,25 +68,62 @@ pub(super) async fn connect(
 pub(super) async fn run(
     socket: &mut transport::Socket,
     profile: Profile,
+    initial_instructions: &str,
     commands: mpsc::Receiver<Command>,
     cancelled: watch::Receiver<Option<&'static str>>,
     partials: Arc<dyn TextStreamSink>,
+    usage_observer: Option<RealtimeUsageObserver>,
 ) -> Result<RawTranscript, LLMError> {
-    run_with_finish_timeout(socket, profile, commands, cancelled, partials, FINISH_TIMEOUT).await
+    run_with_options(
+        socket,
+        profile,
+        initial_instructions,
+        commands,
+        cancelled,
+        partials,
+        FINISH_TIMEOUT,
+        usage_observer,
+    )
+    .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn run_with_finish_timeout(
     socket: &mut transport::Socket,
     profile: Profile,
     commands: mpsc::Receiver<Command>,
+    cancelled: watch::Receiver<Option<&'static str>>,
+    partials: Arc<dyn TextStreamSink>,
+    finish_timeout: Duration,
+) -> Result<RawTranscript, LLMError> {
+    run_with_options(
+        socket,
+        profile,
+        "",
+        commands,
+        cancelled,
+        partials,
+        finish_timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_with_options(
+    socket: &mut transport::Socket,
+    profile: Profile,
+    initial_instructions: &str,
+    commands: mpsc::Receiver<Command>,
     mut cancelled: watch::Receiver<Option<&'static str>>,
     partials: Arc<dyn TextStreamSink>,
     finish_timeout: Duration,
+    usage_observer: Option<RealtimeUsageObserver>,
 ) -> Result<RawTranscript, LLMError> {
     tokio::select! {
         biased;
         reason = cancellation(&mut cancelled) => Err(LLMError::Network(reason.into())),
-        result = compose(socket, profile, commands, partials, finish_timeout) => result,
+        result = compose(socket, profile, initial_instructions, commands, partials, finish_timeout, usage_observer) => result,
     }
 }
 
@@ -101,17 +140,74 @@ pub(super) async fn cancellation(
     }
 }
 
+struct PartialLeakGuard {
+    released: bool,
+    pending: String,
+    offset: u64,
+}
+
+impl PartialLeakGuard {
+    fn new() -> Self {
+        Self {
+            released: false,
+            pending: String::new(),
+            offset: 0,
+        }
+    }
+
+    fn push(&mut self, delta: &str, partials: &dyn TextStreamSink) -> Result<(), LLMError> {
+        if self.released {
+            partials
+                .publish(TextStreamChunk {
+                    text: delta.to_owned(),
+                    offset: self.offset,
+                })
+                .map_err(|_| LLMError::Network("Realtime preview delivery failed".into()))?;
+            self.offset += delta.chars().count() as u64;
+            return Ok(());
+        }
+
+        self.pending.push_str(delta);
+        let stripped = crate::streaming_insert::strip_dictation_prompt_leak(&self.pending);
+        if stripped != self.pending {
+            self.pending = stripped;
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if crate::streaming_insert::is_dictation_prompt_leak_prefix(&self.pending)
+            && self.pending.chars().count() <= 600
+        {
+            return Ok(());
+        }
+
+        self.released = true;
+        let ready = std::mem::take(&mut self.pending);
+        let count = ready.chars().count() as u64;
+        partials
+            .publish(TextStreamChunk {
+                text: ready,
+                offset: self.offset,
+            })
+            .map_err(|_| LLMError::Network("Realtime preview delivery failed".into()))?;
+        self.offset += count;
+        Ok(())
+    }
+}
+
 async fn compose(
     socket: &mut transport::Socket,
     profile: Profile,
+    initial_instructions: &str,
     mut commands: mpsc::Receiver<Command>,
     partials: Arc<dyn TextStreamSink>,
     finish_timeout: Duration,
+    usage_observer: Option<RealtimeUsageObserver>,
 ) -> Result<RawTranscript, LLMError> {
     let mut pcm = profile.needs_24k().then(Resampler::default);
     let mut text = String::new();
     let mut final_snapshot: Option<String> = None;
-    let mut offset = 0;
+    let mut partial_guard = PartialLeakGuard::new();
     let mut finishing = None;
     let mut deadline = Instant::now() + Duration::from_secs(600) + finish_timeout;
     loop {
@@ -129,9 +225,11 @@ async fn compose(
                     Some(Command::Finish { duration_ms, instructions, has_audio }) => {
                         let tail = pcm.as_mut().map(Resampler::finish).unwrap_or_default();
                         if !tail.is_empty() { send(socket, protocol::audio(&tail)).await?; }
-                        // Preserve in-recording style/translation updates using the final context.
-                        // This updates instructions only, never recaptures the host document.
-                        send(socket, profile.instructions(&instructions)).await?;
+                        if instructions != initial_instructions {
+                            // Preserve in-recording style/translation updates using the final context.
+                            // This updates instructions only, never recaptures the host document.
+                            send(socket, profile.instructions(&instructions)).await?;
+                        }
                         if has_audio { send(socket, protocol::commit()).await?; }
                         send(socket, profile.response()).await?;
                         finishing = Some(duration_ms);
@@ -156,9 +254,7 @@ async fn compose(
                                 return Err(LLMError::ParseError("Realtime text exceeded the bounded response limit".into()));
                             }
                             text.push_str(delta);
-                            partials.publish(TextStreamChunk { text: delta.to_owned(), offset })
-                                .map_err(|_| LLMError::Network("Realtime preview delivery failed".into()))?;
-                            offset += delta.chars().count() as u64;
+                            partial_guard.push(delta, partials.as_ref())?;
                         }
                     }
                     Some("response.text.done" | "response.output_text.done") if finishing.is_some() => {
@@ -171,14 +267,32 @@ async fn compose(
                     }
                     Some("response.done") => {
                         let duration_ms = finishing.ok_or_else(|| LLMError::ParseError("Unexpected Realtime response before stop".into()))?;
-                        if let Some(snapshot) = &final_snapshot {
-                            if !text.is_empty() && text.trim() != snapshot.trim() {
-                                return Err(LLMError::ParseError("Realtime final snapshot did not match streamed text".into()));
+                        if let Some(usage) = ReportedTokens::from_response(&value) {
+                            if let Some(observer) = &usage_observer {
+                                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    observer(uuid::Uuid::new_v4(), usage)
+                                }))
+                                .is_err()
+                                {
+                                    log::warn!("[realtime] usage observer panicked");
+                                }
                             }
                         }
-                        let accumulated = if text.is_empty() { final_snapshot.as_deref().unwrap_or("") } else { &text };
+                        if let Some(snapshot) = &final_snapshot {
+                            if !text.is_empty() && text.trim() != snapshot.trim() {
+                                log::warn!(
+                                    "[realtime] response.text.done differed from streamed deltas (streamed_chars={}, snapshot_chars={}); preferring authoritative final text",
+                                    text.trim().chars().count(),
+                                    snapshot.trim().chars().count(),
+                                );
+                            }
+                        }
+                        let accumulated = final_snapshot
+                            .as_deref()
+                            .filter(|snapshot| !snapshot.trim().is_empty())
+                            .unwrap_or(&text);
                         let final_text = protocol::final_text(&value["response"], accumulated)?;
-                        if text.is_empty() {
+                        if !partial_guard.released {
                             partials.publish(TextStreamChunk { text: final_text.clone(), offset: 0 })
                                 .map_err(|_| LLMError::Network("Realtime preview delivery failed".into()))?;
                         }

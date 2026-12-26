@@ -525,6 +525,22 @@ impl OmniProvider {
         self
     }
 
+    pub(crate) fn set_usage_observer(
+        &mut self,
+        observer: crate::polish::LlmUsageObserver,
+    ) {
+        if let Self::OpenAIRealtime(provider) = self {
+            provider.set_usage_observer(observer);
+        }
+    }
+
+    pub(crate) fn usage_metadata(&self) -> Option<(String, String)> {
+        match self {
+            Self::OpenAIRealtime(provider) => Some(provider.usage_metadata()),
+            _ => None,
+        }
+    }
+
     pub fn is_transcription_only(&self) -> bool {
         matches!(self, Self::GeminiTranscribe { .. })
     }

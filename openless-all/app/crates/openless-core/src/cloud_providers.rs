@@ -1314,9 +1314,9 @@ impl TextPolisher for SharedCloudTextPolisher {
                 CloudPolisherProvider::OpenAi(provider) => Some(provider.call_label()),
                 CloudPolisherProvider::Gemini(_) => None,
             };
-            if let CloudPolisherProvider::OpenAi(crate::polish::ActiveLLMProvider::OpenAI(
-                provider,
-            )) = &mut provider
+            let mut usage_archive = if let CloudPolisherProvider::OpenAi(
+                crate::polish::ActiveLLMProvider::OpenAI(provider),
+            ) = &mut provider
             {
                 provider.set_dictation_session(session_id);
                 if let (Some(recorder), Some(generation), Some(label)) =
@@ -1326,32 +1326,40 @@ impl TextPolisher for SharedCloudTextPolisher {
                     let (service, protocol) = provider.usage_metadata();
                     let channel =
                         crate::usage_ledger::sanitized_identifier(&context.llm.provider_id);
+                    let observed: Arc<
+                        Mutex<Option<(uuid::Uuid, crate::usage_ledger::ReportedTokens)>>,
+                    > = Arc::new(Mutex::new(None));
+                    let observed_for_callback = Arc::clone(&observed);
                     provider.set_usage_observer(Arc::new(move |id, usage| {
-                        let record = crate::usage_ledger::UsageRecord {
-                            id,
-                            occurred_at_ms: chrono::Utc::now().timestamp_millis(),
-                            kind: crate::usage_ledger::ServiceKind::Llm,
-                            purpose,
-                            outcome: crate::usage_ledger::ServiceOutcome::Unknown,
-                            provider: crate::usage_ledger::sanitized_identifier(&label.provider),
-                            service: crate::usage_ledger::sanitized_identifier(&service),
-                            protocol: crate::usage_ledger::sanitized_identifier(&protocol),
-                            input_accounting: usage.input_accounting,
-                            channel: channel.clone(),
-                            model: crate::usage_ledger::sanitized_identifier(&label.model),
-                            audio_ms: None,
-                            input_tokens: usage.input,
-                            output_tokens: usage.output,
-                            cached_input_tokens: usage.cached_input,
-                            cache_write_input_tokens: usage.cache_write_input,
-                            reasoning_tokens: usage.reasoning,
-                            synthesized_characters: None,
-                        };
-                        let _ = recorder.submit(generation, record);
+                        let mut guard = observed_for_callback.lock();
+                        match &mut *guard {
+                            Some((_, existing)) => existing.merge_report(usage),
+                            slot @ None => *slot = Some((id, usage)),
+                        }
                     }));
+                    Some(RecordedUsageGuard {
+                        recorder,
+                        generation,
+                        occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                        kind: crate::usage_ledger::ServiceKind::Llm,
+                        purpose,
+                        provider: crate::usage_ledger::sanitized_identifier(&label.provider),
+                        service: crate::usage_ledger::sanitized_identifier(&service),
+                        protocol: crate::usage_ledger::sanitized_identifier(&protocol),
+                        channel,
+                        model: crate::usage_ledger::sanitized_identifier(&label.model),
+                        audio_ms: None,
+                        cancellation: Arc::clone(&cancellation),
+                        observed,
+                        outcome: None,
+                    })
+                } else {
+                    None
                 }
-            }
-            tokio::select! {
+            } else {
+                None
+            };
+            let result = tokio::select! {
                 _ = cancellation.cancelled() => Err(cancelled_provider_error()),
                 result = run_cloud_polish(
                     provider,
@@ -1360,7 +1368,17 @@ impl TextPolisher for SharedCloudTextPolisher {
                     partials,
                     Arc::clone(&cancellation),
                 ) => result,
+            };
+            if let Some(archive) = &mut usage_archive {
+                archive.outcome = Some(match &result {
+                    Ok(_) => crate::usage_ledger::ServiceOutcome::Succeeded,
+                    Err(error) if error.code == BackendErrorCode::Cancelled => {
+                        crate::usage_ledger::ServiceOutcome::Cancelled
+                    }
+                    Err(_) => crate::usage_ledger::ServiceOutcome::Failed,
+                });
             }
+            result
         })
     }
 
@@ -2631,10 +2649,73 @@ fn map_omni_error(error: impl std::fmt::Display) -> BackendError {
     )
 }
 
+fn omni_usage_purpose(context: &DictationContext) -> crate::usage_ledger::ServicePurpose {
+    match usage_purpose(context) {
+        crate::usage_ledger::ServicePurpose::DictationPostprocess => {
+            crate::usage_ledger::ServicePurpose::Dictation
+        }
+        other => other,
+    }
+}
+
+struct RecordedUsageGuard {
+    recorder: Arc<crate::usage_ledger::UsageRecorder>,
+    generation: u64,
+    occurred_at_ms: i64,
+    kind: crate::usage_ledger::ServiceKind,
+    purpose: crate::usage_ledger::ServicePurpose,
+    provider: Option<String>,
+    service: Option<String>,
+    protocol: Option<String>,
+    channel: Option<String>,
+    model: Option<String>,
+    audio_ms: Option<u64>,
+    cancellation: Arc<ProviderCancellation>,
+    observed: Arc<Mutex<Option<(uuid::Uuid, crate::usage_ledger::ReportedTokens)>>>,
+    outcome: Option<crate::usage_ledger::ServiceOutcome>,
+}
+
+impl Drop for RecordedUsageGuard {
+    fn drop(&mut self) {
+        let Some((id, tokens)) = self.observed.lock().take() else {
+            return;
+        };
+        let outcome = self.outcome.unwrap_or_else(|| {
+            if self.cancellation.is_cancelled() {
+                crate::usage_ledger::ServiceOutcome::Cancelled
+            } else {
+                crate::usage_ledger::ServiceOutcome::Unknown
+            }
+        });
+        let record = crate::usage_ledger::UsageRecord {
+            id,
+            occurred_at_ms: self.occurred_at_ms,
+            kind: self.kind,
+            purpose: self.purpose,
+            outcome,
+            provider: self.provider.take(),
+            service: self.service.take(),
+            protocol: self.protocol.take(),
+            input_accounting: tokens.input_accounting,
+            channel: self.channel.take(),
+            model: self.model.take(),
+            audio_ms: self.audio_ms,
+            input_tokens: tokens.input,
+            output_tokens: tokens.output,
+            cached_input_tokens: tokens.cached_input,
+            cache_write_input_tokens: tokens.cache_write_input,
+            reasoning_tokens: tokens.reasoning,
+            synthesized_characters: None,
+        };
+        let _ = self.recorder.submit(self.generation, record);
+    }
+}
+
 pub struct SharedOmniDictationEngine {
     credentials: Arc<dyn CredentialStore>,
     recorder: Arc<dyn AudioRecorder>,
     task_spawner: Arc<dyn TaskSpawner>,
+    usage_recorder: Option<Arc<crate::usage_ledger::UsageRecorder>>,
     sessions: Arc<Mutex<HashMap<SessionId, Arc<OmniSession>>>>,
     pending_captures: Arc<Mutex<HashMap<SessionId, Box<dyn PendingAudioCapture>>>>,
 }
@@ -2653,9 +2734,18 @@ impl SharedOmniDictationEngine {
             credentials,
             recorder,
             task_spawner,
+            usage_recorder: None,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_captures: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn with_usage_recorder(
+        mut self,
+        recorder: Arc<crate::usage_ledger::UsageRecorder>,
+    ) -> Self {
+        self.usage_recorder = Some(recorder);
+        self
     }
 }
 
@@ -2704,6 +2794,8 @@ struct OmniSession {
     finishing: AtomicBool,
     retain_failed_recording: AtomicBool,
     progress: Arc<dyn EngineProgressSink>,
+    usage_recorder: Option<(Arc<crate::usage_ledger::UsageRecorder>, u64)>,
+    observed_usage: Arc<Mutex<Option<(uuid::Uuid, crate::usage_ledger::ReportedTokens)>>>,
 }
 
 #[derive(Default)]
@@ -2876,6 +2968,10 @@ impl DictationEngine for SharedOmniDictationEngine {
         let sessions = Arc::clone(&self.sessions);
         let pending_captures = Arc::clone(&self.pending_captures);
         let task_spawner = Arc::clone(&self.task_spawner);
+        let usage_recorder = self
+            .usage_recorder
+            .as_ref()
+            .map(|recorder| (Arc::clone(recorder), recorder.generation()));
         Box::pin(async move {
             let mut capture = Some(capture);
             let duplicate_pending = {
@@ -2899,6 +2995,9 @@ impl DictationEngine for SharedOmniDictationEngine {
                     "Omni provisional capture already exists",
                 ));
             }
+            let observed_usage: Arc<
+                Mutex<Option<(uuid::Uuid, crate::usage_ledger::ReportedTokens)>>,
+            > = Arc::new(Mutex::new(None));
             let provider = match build_omni_provider_with_task_spawner(
                 credentials.as_ref(),
                 &context,
@@ -2906,7 +3005,19 @@ impl DictationEngine for SharedOmniDictationEngine {
             )
             .await
             {
-                Ok(provider) => Arc::new(provider),
+                Ok(mut provider) => {
+                    if usage_recorder.is_some() {
+                        let observed_for_callback = Arc::clone(&observed_usage);
+                        provider.set_usage_observer(Arc::new(move |id, usage| {
+                            let mut guard = observed_for_callback.lock();
+                            match &mut *guard {
+                                Some((_, existing)) => existing.merge_report(usage),
+                                slot @ None => *slot = Some((id, usage)),
+                            }
+                        }));
+                    }
+                    Arc::new(provider)
+                }
                 Err(error) => {
                     let pending_capture = pending_captures.lock().remove(&session_id);
                     if let Some(capture) = pending_capture {
@@ -2929,6 +3040,8 @@ impl DictationEngine for SharedOmniDictationEngine {
                 finishing: AtomicBool::new(false),
                 retain_failed_recording: AtomicBool::new(false),
                 progress: Arc::clone(&progress),
+                usage_recorder,
+                observed_usage,
             });
             let duplicate = {
                 let mut active = sessions.lock();
@@ -3013,11 +3126,28 @@ impl DictationEngine for SharedOmniDictationEngine {
         let recorder = Arc::clone(&self.recorder);
         let sessions = Arc::clone(&self.sessions);
         let task_spawner = Arc::clone(&self.task_spawner);
+        let usage_recorder = self
+            .usage_recorder
+            .as_ref()
+            .map(|recorder| (Arc::clone(recorder), recorder.generation()));
         Box::pin(async move {
-            let provider = Arc::new(
+            let observed_usage: Arc<
+                Mutex<Option<(uuid::Uuid, crate::usage_ledger::ReportedTokens)>>,
+            > = Arc::new(Mutex::new(None));
+            let mut provider =
                 build_omni_provider_with_task_spawner(credentials.as_ref(), &context, task_spawner)
-                    .await?,
-            );
+                    .await?;
+            if usage_recorder.is_some() {
+                let observed_for_callback = Arc::clone(&observed_usage);
+                provider.set_usage_observer(Arc::new(move |id, usage| {
+                    let mut guard = observed_for_callback.lock();
+                    match &mut *guard {
+                        Some((_, existing)) => existing.merge_report(usage),
+                        slot @ None => *slot = Some((id, usage)),
+                    }
+                }));
+            }
+            let provider = Arc::new(provider);
             let pcm = Arc::new(OmniPcm::default());
             let cancellation = Arc::new(ProviderCancellation::default());
             let session = Arc::new(OmniSession {
@@ -3029,6 +3159,8 @@ impl DictationEngine for SharedOmniDictationEngine {
                 finishing: AtomicBool::new(false),
                 retain_failed_recording: AtomicBool::new(false),
                 progress: Arc::clone(&progress),
+                usage_recorder,
+                observed_usage,
             });
             {
                 let mut active = sessions.lock();
@@ -3272,6 +3404,34 @@ impl DictationEngine for SharedOmniDictationEngine {
             };
             let provider = Arc::clone(&session.provider);
             let cancellation = Arc::clone(&session.cancellation);
+            let mut usage_archive = session.usage_recorder.as_ref().map(|(recorder, generation)| {
+                let label = provider.call_label();
+                let (service, protocol) = provider
+                    .usage_metadata()
+                    .map(|(service, protocol)| {
+                        (
+                            crate::usage_ledger::sanitized_identifier(&service),
+                            crate::usage_ledger::sanitized_identifier(&protocol),
+                        )
+                    })
+                    .unwrap_or((None, None));
+                RecordedUsageGuard {
+                    recorder: Arc::clone(recorder),
+                    generation: *generation,
+                    occurred_at_ms: chrono::Utc::now().timestamp_millis(),
+                    kind: crate::usage_ledger::ServiceKind::Multimodal,
+                    purpose: omni_usage_purpose(&context),
+                    provider: crate::usage_ledger::sanitized_identifier(&label.provider),
+                    service,
+                    protocol,
+                    channel: crate::usage_ledger::sanitized_identifier(&context.omni.provider_id),
+                    model: crate::usage_ledger::sanitized_identifier(&label.model),
+                    audio_ms: Some(duration_ms),
+                    cancellation: Arc::clone(&cancellation),
+                    observed: Arc::clone(&session.observed_usage),
+                    outcome: None,
+                }
+            });
             let started = Instant::now();
             let result = tokio::select! {
                 biased;
@@ -3300,6 +3460,13 @@ impl DictationEngine for SharedOmniDictationEngine {
                 }
             }
             if let Some(error) = publish_error.lock().take() {
+                if let Some(archive) = &mut usage_archive {
+                    archive.outcome = Some(if error.code == BackendErrorCode::Cancelled {
+                        crate::usage_ledger::ServiceOutcome::Cancelled
+                    } else {
+                        crate::usage_ledger::ServiceOutcome::Failed
+                    });
+                }
                 remove_omni_session(&sessions, session_id, &session);
                 let mut failure = EngineFailure::new(error, EngineFailureStage::Polishing);
                 failure.duration_ms = Some(duration_ms);
@@ -3323,8 +3490,20 @@ impl DictationEngine for SharedOmniDictationEngine {
                 }
             });
             let (output, source_text) = match result {
-                Ok((output, source_text)) if !output.trim().is_empty() => (output, source_text),
+                Ok((output, source_text)) if !output.trim().is_empty() => {
+                    if let Some(archive) = &mut usage_archive {
+                        archive.outcome = Some(if session.cancellation.is_cancelled() {
+                            crate::usage_ledger::ServiceOutcome::Cancelled
+                        } else {
+                            crate::usage_ledger::ServiceOutcome::Succeeded
+                        });
+                    }
+                    (output, source_text)
+                }
                 Ok(_) => {
+                    if let Some(archive) = &mut usage_archive {
+                        archive.outcome = Some(crate::usage_ledger::ServiceOutcome::Failed);
+                    }
                     let error = BackendError::new(
                         BackendErrorCode::Provider,
                         "Omni provider returned empty output",
@@ -3337,6 +3516,13 @@ impl DictationEngine for SharedOmniDictationEngine {
                     return Err(failure);
                 }
                 Err(error) => {
+                    if let Some(archive) = &mut usage_archive {
+                        archive.outcome = Some(if error.code == BackendErrorCode::Cancelled {
+                            crate::usage_ledger::ServiceOutcome::Cancelled
+                        } else {
+                            crate::usage_ledger::ServiceOutcome::Failed
+                        });
+                    }
                     remove_omni_session(&sessions, session_id, &session);
                     let mut failure = EngineFailure::new(error, EngineFailureStage::Polishing);
                     failure.duration_ms = Some(duration_ms);
@@ -3905,10 +4091,12 @@ fn finalize_omni_output(
     echo: &PromptEcho,
 ) -> (String, Option<String>) {
     if let Some(text) = live_text {
+        let text = crate::streaming_insert::strip_dictation_prompt_leak(text.trim());
         let source = translation_active
             .then(|| omni_section(&source_section(raw), false))
+            .map(|source| crate::streaming_insert::strip_dictation_prompt_leak(&source))
             .filter(|source| !source.is_empty());
-        return (text.trim().to_string(), source);
+        return (text, source);
     }
     let cleaned = crate::polish::clean_polish_output(raw);
     if let Some(reply) = marked_reply_in_json(&cleaned) {
@@ -3929,8 +4117,16 @@ fn finalize_omni_output(
     } else {
         (omni_section(&cleaned, false), None)
     };
-    if echo.repeats(&text) || source.as_deref().is_some_and(|source| echo.repeats(source)) {
-        log::warn!("[omni] reply repeats the prompt; nothing is inserted");
+    let had_text = !text.trim().is_empty();
+    let text = crate::streaming_insert::strip_dictation_prompt_leak(&text);
+    let source = source
+        .map(|source| crate::streaming_insert::strip_dictation_prompt_leak(&source))
+        .filter(|source| !source.is_empty());
+    if (had_text && text.trim().is_empty())
+        || echo.repeats(&text)
+        || source.as_deref().is_some_and(|source| echo.repeats(source))
+    {
+        log::warn!("[omni] reply repeats the prompt or is empty after leak stripping; nothing is inserted");
         return (String::new(), None);
     }
     (text, source)
@@ -5379,11 +5575,105 @@ mod tests {
             records[0].purpose,
             crate::usage_ledger::ServicePurpose::DictationPostprocess
         );
+        assert_eq!(
+            records[0].outcome,
+            crate::usage_ledger::ServiceOutcome::Succeeded
+        );
         let stored =
             crate::store::debug_file_document_text(&directory.join("usage.json"), "service-usage.json")
                 .unwrap();
         assert!(!stored.contains("private text"));
         assert!(!stored.contains("fixture-key"));
+        server.join().unwrap();
+        drop(polisher);
+        drop(recorder);
+        crate::fs_ops::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn polish_usage_records_failed_outcome_when_stream_errors_after_usage() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let mut bytes = Vec::new();
+            loop {
+                let count = socket.read(&mut buffer).unwrap();
+                if count == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(header_end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                    let header_end = header_end + 4;
+                    let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if bytes.len() >= header_end + length {
+                        break;
+                    }
+                }
+            }
+            // Stream reports usage and completes with empty content so polish fails after reporting usage.
+            let events = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":18,\"completion_tokens\":0}}\n\ndata: [DONE]\n\n";
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", events.len()).unwrap();
+            socket.write_all(events).unwrap();
+        });
+        let directory =
+            std::env::temp_dir().join(format!("openless-polish-fail-usage-{}", uuid::Uuid::new_v4()));
+        let ledger =
+            Arc::new(crate::usage_ledger::UsageLedger::open(directory.join("usage.json")).unwrap());
+        let recorder = Arc::new(crate::usage_ledger::UsageRecorder::start(ledger).unwrap());
+        let credentials = Arc::new(InMemoryCredentialStore::default());
+        write_channel_secret(
+            &credentials,
+            CredentialNamespace::Llm,
+            "llm-channel",
+            LLM_API_KEY_ACCOUNT,
+            "fixture-key",
+        )
+        .await;
+        write_channel_secret(
+            &credentials,
+            CredentialNamespace::Llm,
+            "llm-channel",
+            LLM_ENDPOINT_ACCOUNT,
+            &format!("http://{address}"),
+        )
+        .await;
+        let mut llm = ProviderInvocation::new("llm-channel", "deepseek");
+        llm.model = Some("fixture-model".into());
+        let context = Arc::new(DictationContext {
+            llm,
+            ..DictationContext::default()
+        });
+        let polisher =
+            SharedCloudTextPolisher::new(credentials).with_usage_recorder(recorder.clone());
+        let err = polisher
+            .polish(
+                SessionId::new(),
+                context,
+                "private text".into(),
+                Arc::new(IgnoreTextStreamSink),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, BackendErrorCode::Provider);
+        let (records, failures) = recorder.snapshot().unwrap();
+        assert_eq!(failures, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].outcome,
+            crate::usage_ledger::ServiceOutcome::Failed
+        );
+        assert_eq!(records[0].input_tokens, Some(18));
         server.join().unwrap();
         drop(polisher);
         drop(recorder);

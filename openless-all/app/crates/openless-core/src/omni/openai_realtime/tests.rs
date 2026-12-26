@@ -302,7 +302,15 @@ fn setup_and_finalization_keep_ga_text_contract_and_hide_upstream_error_payloads
     .unwrap_err()
     .to_string();
     assert!(limited.contains("output limit"));
-    assert!(protocol::final_text(&json!({"status":"completed", "output":[{"content":[{"type":"output_text","text":"different"}]}]}), "partial").is_err());
+    // When streamed/snapshot text differs from authoritative response.done, prefer response.done.
+    assert_eq!(
+        protocol::final_text(
+            &json!({"status":"completed", "output":[{"content":[{"type":"output_text","text":"different"}]}]}),
+            "partial",
+        )
+        .unwrap(),
+        "different"
+    );
     let error =
         protocol::server_error(&json!({"code":"rate_limit_exceeded", "message":"PRIVATE_PAYLOAD"}))
             .to_string();
@@ -424,7 +432,7 @@ async fn incomplete_and_closed_responses_never_promote_partial_text_to_success()
             .connect("prompt", Arc::new(Capture::default()))
             .await
             .unwrap();
-        active.consume_pcm_chunk(&audio(1, 1_600));
+        active.consume_pcm_chunk(&audio(1000, 1_600));
         assert!(active.finish("prompt").await.is_err());
         server.await.unwrap();
     }
@@ -469,7 +477,7 @@ async fn cancelled_finish_future_closes_worker_even_if_the_public_session_is_ret
         .connect("prompt", Arc::new(Capture::default()))
         .await
         .unwrap();
-    active.consume_pcm_chunk(&audio(1, 1_600));
+    active.consume_pcm_chunk(&audio(1000, 1_600));
     let retained = active.clone();
     let pending = tokio::spawn(async move { retained.finish("prompt").await });
     timeout(DEADLINE, observed).await.unwrap().unwrap();
@@ -583,7 +591,7 @@ async fn cancellation_interrupts_a_pending_session_setup_and_releases_queued_pcm
         .connect("prompt", Arc::new(Capture::default()))
         .await
         .unwrap();
-    active.consume_pcm_chunk(&audio(1, 16_000));
+    active.consume_pcm_chunk(&audio(1000, 16_000));
     timeout(DEADLINE, observed).await.unwrap().unwrap();
     active.cancel();
     assert!(active.finish("prompt").await.is_err());
@@ -603,7 +611,7 @@ async fn setup_rejection_is_an_error_even_if_audio_and_stop_were_already_queued(
         .connect("prompt", Arc::new(Capture::default()))
         .await
         .unwrap();
-    active.consume_pcm_chunk(&audio(1, 16_000));
+    active.consume_pcm_chunk(&audio(1000, 16_000));
     let error = active.finish("prompt").await.unwrap_err().to_string();
     assert!(error.contains("authentication"));
     assert!(!error.contains("PRIVATE_CREDENTIAL_OR_TEXT"));
@@ -651,7 +659,7 @@ async fn recorded_retry_preserves_user_text_beside_audio_and_text_only_requests_
         })
         .await;
         let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
-        let wav = crate::asr::wav::encode_wav_16k_mono(&vec![1i16; 1_600]);
+        let wav = crate::asr::wav::encode_wav_16k_mono(&vec![1000i16; 1_600]);
         let result = provider
             .complete_streaming(
                 "prompt",
@@ -788,4 +796,192 @@ async fn finish_timeout_fails_with_llm_timeout_at_deadline() {
         "finish timeout fired outside expected window: {elapsed:?}"
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn silence_gate_rejects_near_silence_and_clicks_but_accepts_short_chinese_speech() {
+    // 1. -44 dBFS room noise (amplitude ~207 RMS -> sine peak ~292) and short click must be rejected locally.
+    let room_noise_44db: Vec<u8> = (0..16_000)
+        .flat_map(|i| {
+            let sample = ((i as f64 * 2.0 * std::f64::consts::PI * 180.0 / 16_000.0).sin() * 290.0)
+                as i16;
+            sample.to_le_bytes()
+        })
+        .collect();
+    let mut click = audio(0, 8_000);
+    click.extend(audio(20_000, 320)); // 20 ms loud impulse
+    click.extend(audio(0, 8_000));
+
+    for rejected_pcm in [room_noise_44db, click] {
+        let (sent, observed) = oneshot::channel();
+        let (endpoint, server) = serve(|mut socket| async move {
+            ready(&mut socket).await;
+            sent.send(()).unwrap();
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let ty = serde_json::from_str::<Value>(&text).unwrap()["type"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
+                        assert_ne!(ty, "response.create", "silence gate must block response.create");
+                    }
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+        let active = provider
+            .connect("prompt", Arc::new(Capture::default()))
+            .await
+            .unwrap();
+        timeout(DEADLINE, observed).await.unwrap().unwrap();
+        active.consume_pcm_chunk(&rejected_pcm);
+        assert!(active.finish("prompt").await.is_err());
+        server.await.unwrap();
+    }
+
+    // 2. Short legitimate Chinese utterance (~60 ms voiced core at -25 dBFS + 60 ms quiet tail) passes.
+    let mut short_speech = audio(0, 480); // 30 ms lead-in
+    short_speech.extend(audio(2_000, 960)); // 60 ms voiced core (~ -24.3 dBFS)
+    short_speech.extend(audio(0, 480)); // 30 ms tail
+
+    let (endpoint, server) = serve(|mut socket| async move {
+        ready(&mut socket).await;
+        let events = until_response(&mut socket).await;
+        assert!(events.iter().any(|e| e["type"] == "response.create"));
+        completed(&mut socket, "好。").await;
+        closed(&mut socket).await;
+    })
+    .await;
+    let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+    let active = provider
+        .connect("prompt", Arc::new(Capture::default()))
+        .await
+        .unwrap();
+    active.consume_pcm_chunk(&short_speech);
+    let result = active.finish("prompt").await.unwrap();
+    assert_eq!(result.text, "好。");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn finish_skips_redundant_session_update_when_instructions_are_unchanged() {
+    let (endpoint, server) = serve(|mut socket| async move {
+        let setup = ready(&mut socket).await;
+        assert_eq!(setup["session"]["instructions"], "unchanged prompt");
+        let events = until_response(&mut socket).await;
+        assert!(
+            !events.iter().any(|e| e["type"] == "session.update"),
+            "must skip redundant session.update when instructions did not change"
+        );
+        let end = &events[events.len() - 2..];
+        assert_eq!(end[0]["type"], "input_audio_buffer.commit");
+        assert_eq!(end[1]["type"], "response.create");
+        completed(&mut socket, "完成。").await;
+        closed(&mut socket).await;
+    })
+    .await;
+    let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+    let active = provider
+        .connect("unchanged prompt", Arc::new(Capture::default()))
+        .await
+        .unwrap();
+    active.consume_pcm_chunk(&audio(1234, 1_600));
+    let result = active.finish("unchanged prompt").await.unwrap();
+    assert_eq!(result.text, "完成。");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn delta_snapshot_and_response_done_trivial_diff_prefers_authoritative_text() {
+    let (endpoint, server) = serve(|mut socket| async move {
+        ready(&mut socket).await;
+        until_response(&mut socket).await;
+        send(
+            &mut socket,
+            json!({"type":"response.output_text.delta", "delta":"你好"}),
+        )
+        .await;
+        send(
+            &mut socket,
+            json!({"type":"response.output_text.done", "text":"你好，"}),
+        )
+        .await;
+        completed(&mut socket, "你好。").await;
+        closed(&mut socket).await;
+    })
+    .await;
+    let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+    let active = provider
+        .connect("prompt", Arc::new(Capture::default()))
+        .await
+        .unwrap();
+    active.consume_pcm_chunk(&audio(1234, 1_600));
+    let result = active.finish("prompt").await.unwrap();
+    assert_eq!(result.text, "你好。");
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_leak_is_stripped_from_partials_and_final_and_standalone_leak_is_rejected() {
+    let leaked = "先按上述边界处理本次口述明确指向的局部自我修订；其余短句贴近实际发音和原有措辞，只补必要标点、按偏好规范字形、修正明确误识别，不套用示例或改写为更正式、更客气的请求。";
+
+    // Case 1: standalone prompt leak -> rejected as empty/no text
+    let (endpoint, server) = serve({
+        let leaked = leaked.to_owned();
+        move |mut socket| async move {
+            ready(&mut socket).await;
+            until_response(&mut socket).await;
+            send(
+                &mut socket,
+                json!({"type":"response.output_text.delta", "delta": leaked}),
+            )
+            .await;
+            completed(&mut socket, &leaked).await;
+            closed(&mut socket).await;
+        }
+    })
+    .await;
+    let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+    let capture = Arc::new(Capture::default());
+    let active = provider.connect("prompt", capture.clone()).await.unwrap();
+    active.consume_pcm_chunk(&audio(1234, 1_600));
+    assert!(active.finish("prompt").await.is_err());
+    assert!(capture.0.lock().is_empty(), "leaked prompt must never reach partials");
+    server.await.unwrap();
+
+    // Case 2: prompt leak prepended before real speech -> prefix stripped, real speech preserved
+    let (endpoint, server) = serve({
+        let leaked = leaked.to_owned();
+        move |mut socket| async move {
+            ready(&mut socket).await;
+            until_response(&mut socket).await;
+            let full = format!("{leaked}\n\n明天下午三点开会。");
+            send(
+                &mut socket,
+                json!({"type":"response.output_text.delta", "delta": &leaked[..12]}),
+            )
+            .await;
+            send(
+                &mut socket,
+                json!({"type":"response.output_text.delta", "delta": format!("{}\n\n明天下午三点开会。", &leaked[12..])}),
+            )
+            .await;
+            completed(&mut socket, &full).await;
+            closed(&mut socket).await;
+        }
+    })
+    .await;
+    let provider = OpenAIRealtime::new(config(&endpoint), Arc::new(crate::TokioTaskSpawner));
+    let capture = Arc::new(Capture::default());
+    let active = provider.connect("prompt", capture.clone()).await.unwrap();
+    active.consume_pcm_chunk(&audio(1234, 1_600));
+    let result = active.finish("prompt").await.unwrap();
+    assert_eq!(result.text, "明天下午三点开会。");
+    let streamed: String = capture.0.lock().iter().map(|c| c.text.as_str()).collect();
+    assert_eq!(streamed, "明天下午三点开会。");
+    server.await.unwrap();
 }

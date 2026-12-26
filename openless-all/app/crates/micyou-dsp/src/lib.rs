@@ -931,6 +931,8 @@ pub struct DspProcessor {
     agc_smoothed_gain: f32,
     // VAD fade state (0.0 = muted, 1.0 = full)
     vad_fade: f32,
+    // Remaining hangover frames (10 ms @ 48 kHz each) before VAD starts releasing
+    vad_hangover_frames: usize,
     #[cfg(feature = "noise-suppression")]
     spectrum_analyzer: Option<SpectrumAnalyzer>,
     spectrum_tick: usize,
@@ -1063,7 +1065,8 @@ impl DspProcessor {
             dereverb_index: 0,
             agc_envelope: 0.0,
             agc_smoothed_gain: 1.0,
-            vad_fade: 1.0,
+            vad_fade: 0.0,
+            vad_hangover_frames: 0,
             #[cfg(feature = "noise-suppression")]
             spectrum_analyzer: None,
             spectrum_tick: 0,
@@ -1180,7 +1183,7 @@ impl DspProcessor {
                     }
                 }
                 "VAD" if settings.vad_enabled => {
-                    self.apply_vad(&mut to_process, settings.vad_threshold);
+                    self.apply_vad(&mut to_process, channels.max(1), settings.vad_threshold);
                 }
                 PLUGIN_CHAIN_NODE => {
                     // Legacy synthetic plugin stage (may be absent): runs
@@ -1695,23 +1698,54 @@ impl DspProcessor {
 
     // ── VAD ─────────────────────────────────────────────────────────────────
 
-    fn apply_vad(&mut self, data: &mut [f32], threshold_db: f32) {
-        let rms = compute_rms(data);
-        let rms_db = if rms > 1e-10 {
-            20.0 * rms.log10()
-        } else {
-            -100.0
-        };
-        let target_fade = if rms_db >= threshold_db { 1.0 } else { 0.0 };
-        let fade_speed = if target_fade > self.vad_fade {
-            0.1
-        } else {
-            0.02
-        };
-        self.vad_fade += fade_speed * (target_fade - self.vad_fade);
-        self.vad_fade = self.vad_fade.clamp(0.0, 1.0);
-        for sample in data.iter_mut() {
-            *sample *= self.vad_fade;
+    fn apply_vad(&mut self, data: &mut [f32], channels: usize, threshold_db: f32) {
+        const VAD_HANGOVER_FRAMES: usize = 15; // 150 ms at 48 kHz (480 samples/frame)
+        const VAD_ATTACK_SPEED: f32 = 0.5;
+        const VAD_RELEASE_SPEED: f32 = 0.15;
+        const VAD_FADE_EPSILON: f32 = 1e-4;
+
+        let frame_samples = RNNOISE_FRAME_SIZE * channels.max(1);
+        for chunk in data.chunks_mut(frame_samples) {
+            let rms = compute_rms(chunk);
+            let rms_db = if rms > 1e-10 {
+                20.0 * rms.log10()
+            } else {
+                -100.0
+            };
+            let target_fade = if rms_db >= threshold_db {
+                self.vad_hangover_frames = VAD_HANGOVER_FRAMES;
+                1.0
+            } else if self.vad_hangover_frames > 0 {
+                self.vad_hangover_frames -= 1;
+                1.0
+            } else {
+                0.0
+            };
+            let fade_speed = if target_fade > self.vad_fade {
+                VAD_ATTACK_SPEED
+            } else {
+                VAD_RELEASE_SPEED
+            };
+            let start_fade = self.vad_fade;
+            self.vad_fade += fade_speed * (target_fade - self.vad_fade);
+            self.vad_fade = self.vad_fade.clamp(0.0, 1.0);
+            if target_fade == 0.0 && self.vad_fade < VAD_FADE_EPSILON {
+                self.vad_fade = 0.0;
+            }
+            let end_fade = self.vad_fade;
+            if start_fade == 0.0 && end_fade == 0.0 {
+                chunk.fill(0.0);
+            } else if (end_fade - start_fade).abs() < f32::EPSILON {
+                for sample in chunk.iter_mut() {
+                    *sample *= end_fade;
+                }
+            } else {
+                let len = chunk.len().max(1) as f32;
+                for (idx, sample) in chunk.iter_mut().enumerate() {
+                    let t = (idx + 1) as f32 / len;
+                    *sample *= start_fade + (end_fade - start_fade) * t;
+                }
+            }
         }
     }
 
@@ -2000,6 +2034,72 @@ mod tests {
             "Expected muted, got {}",
             data[data.len() - 1]
         );
+    }
+
+    #[test]
+    fn test_vad_starts_closed_and_never_leaks_initial_room_noise() {
+        let settings = Arc::new(RwLock::new(AudioDspSettings {
+            vad_enabled: true,
+            vad_threshold: -40.0,
+            ..Default::default()
+        }));
+        let mut processor = DspProcessor::new(settings, None);
+        // -50 dBFS room noise (~0.00316), well below -40 dB threshold
+        let mut first_frame = vec![0.003; 480];
+        processor.process(&mut first_frame, 1, 0.0);
+        assert!(
+            first_frame.iter().all(|&sample| sample == 0.0),
+            "VAD must start closed (vad_fade=0.0) and mute initial room noise completely"
+        );
+        assert_eq!(processor.vad_fade, 0.0);
+    }
+
+    #[test]
+    fn test_vad_fast_attack_hangover_and_exact_zero_clamp() {
+        let settings = Arc::new(RwLock::new(AudioDspSettings {
+            vad_enabled: true,
+            vad_threshold: -35.0,
+            ..Default::default()
+        }));
+        let mut processor = DspProcessor::new(settings, None);
+
+        // Speech at ~ -20 dBFS (0.1) opens the gate quickly within a few 10ms frames.
+        for _ in 0..4 {
+            let mut speech = vec![0.1; 480];
+            processor.process(&mut speech, 1, 0.0);
+        }
+        assert!(
+            processor.vad_fade > 0.9,
+            "expected fast attack > 0.9 after 4 frames, got {}",
+            processor.vad_fade
+        );
+
+        // During the 15-frame hangover, quiet audio remains unattenuated (near 1.0).
+        let mut hangover_sample = vec![0.002; 480];
+        processor.process(&mut hangover_sample, 1, 0.0);
+        assert!(
+            processor.vad_fade > 0.9,
+            "expected hangover to keep gate open, got {}",
+            processor.vad_fade
+        );
+        for _ in 0..14 {
+            let mut quiet = vec![0.002; 480];
+            processor.process(&mut quiet, 1, 0.0);
+        }
+        assert!(processor.vad_fade > 0.9);
+
+        // After hangover expires, release smoothly decays and clamps < 1e-4 to exact 0.0.
+        for _ in 0..70 {
+            let mut quiet = vec![0.002; 480];
+            processor.process(&mut quiet, 1, 0.0);
+        }
+        assert_eq!(
+            processor.vad_fade, 0.0,
+            "expected near-zero vad_fade to clamp to exact 0.0"
+        );
+        let mut trailing_noise = vec![0.002; 480];
+        processor.process(&mut trailing_noise, 1, 0.0);
+        assert!(trailing_noise.iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

@@ -93,6 +93,15 @@ impl ReportedTokens {
                 .pointer("/input_tokens_details/cache_creation_input_tokens")
                 .is_some()
             || usage
+                .pointer("/input_token_details/cached_tokens")
+                .is_some()
+            || usage
+                .pointer("/input_token_details/cache_write_tokens")
+                .is_some()
+            || usage
+                .pointer("/input_token_details/cache_creation_input_tokens")
+                .is_some()
+            || usage
                 .pointer("/prompt_tokens_details/cache_creation_input_tokens")
                 .is_some()
             || usage
@@ -126,6 +135,7 @@ impl ReportedTokens {
                 .and_then(|value| value.as_u64()),
             cached_input: usage
                 .pointer("/input_tokens_details/cached_tokens")
+                .or_else(|| usage.pointer("/input_token_details/cached_tokens"))
                 .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
                 .or_else(|| usage.get("prompt_cache_hit_tokens"))
                 .or_else(|| usage.get("cache_read_input_tokens"))
@@ -135,11 +145,14 @@ impl ReportedTokens {
                 .get("cache_creation_input_tokens")
                 .or_else(|| usage.pointer("/input_tokens_details/cache_write_tokens"))
                 .or_else(|| usage.pointer("/input_tokens_details/cache_creation_input_tokens"))
+                .or_else(|| usage.pointer("/input_token_details/cache_write_tokens"))
+                .or_else(|| usage.pointer("/input_token_details/cache_creation_input_tokens"))
                 .or_else(|| usage.pointer("/prompt_tokens_details/cache_creation_input_tokens"))
                 .or_else(|| usage.pointer("/prompt_tokens_details/cache_write_tokens"))
                 .and_then(|value| value.as_u64()),
             reasoning: usage
                 .pointer("/output_tokens_details/reasoning_tokens")
+                .or_else(|| usage.pointer("/output_token_details/reasoning_tokens"))
                 .or_else(|| usage.pointer("/completion_tokens_details/reasoning_tokens"))
                 .and_then(|value| value.as_u64()),
         };
@@ -971,5 +984,42 @@ mod tests {
                 Some(CacheInputAccounting::Inclusive)
             );
         }
+    }
+
+    #[test]
+    fn realtime_response_done_token_details_are_parsed() {
+        use serde_json::json;
+        let payload = json!({
+            "type": "response.done",
+            "response": {
+                "status": "completed",
+                "usage": {
+                    "total_tokens": 120,
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "input_token_details": {
+                        "cached_tokens": 30,
+                        "text_tokens": 80,
+                        "audio_tokens": 20
+                    },
+                    "output_token_details": {
+                        "text_tokens": 20,
+                        "reasoning_tokens": 4
+                    }
+                }
+            }
+        });
+        let tokens = ReportedTokens::from_response(&payload).unwrap();
+        assert_eq!(
+            tokens,
+            ReportedTokens {
+                input_accounting: Some(CacheInputAccounting::Inclusive),
+                input: Some(100),
+                output: Some(20),
+                cached_input: Some(30),
+                cache_write_input: None,
+                reasoning: Some(4),
+            }
+        );
     }
 }
